@@ -75,6 +75,21 @@ refuses xHCI, NVMe, and PCI virtio bus-master assignment. PCI memory decoding no
 implicitly enables bus mastering. Green retains its trusted in-kernel identity-DMA path behind
 an unsafe authorization; fake-backend tests cover domain lifecycle and bounded mappings.
 
+For a read-only Linux inventory of firmware scopes and PCI bridge/requester routing, build
+`green-tea-acpi`'s example as the regular user with
+`cargo build -p green-tea-acpi --example dmar-inventory`, then run
+`sudo target/debug/examples/dmar-inventory`; root is needed only to read
+`/sys/firmware/acpi/tables/DMAR`. It reads PCI configuration through sysfs and does not write
+PCI registers, enable an IOMMU, or take ownership of devices. On the current laptop, the
+inventory reports two segment-0 units: an explicit unit for the integrated GPU and an
+include-all unit, plus an RMRR at `0x70000000..0x74800000` scoped to that GPU. The Realtek
+`10ec:8168` NIC at `0000:04:00.0` resolves to the include-all unit, is in Linux group `19`
+(`DMA-FQ`) under `r8169`, and has no RMRR in this table. Those firmware and Linux reports are
+inventory evidence only: they do not prove Green Tea isolation, exclusive ownership,
+quiescence, or safe recovery after a DMA fault. A physical test remains gated on a verified
+device-specific stimulus and recovery procedure, followed by separate user approval; none has
+been performed.
+
 `green-tea-memory` describes nonempty, aligned, overflow-checked physical ranges. Its
 `OwnedRange` token is non-copyable and lifetime-bound, but intentionally exposes no safe raw
 memory dereference and does not itself allocate or free storage. The board boot check validates
