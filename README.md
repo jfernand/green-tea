@@ -22,6 +22,7 @@ under `allocators/`, `drivers/` and `kernels/`, respectively:
 | [`green-tea-v1`](green-tea-v1) | The first working version, x86_64 only. One global `MAIN` context, `static mut` state, and a `VecDeque` `run()` scheduler. Its git history goes through the bugs: a shadowed `static`, a missing `done` flag, and a stack misaligned for the SysV ABI. |
 | [`green-tea-v2`](green-tea-v2) | The same ideas split into layers: `arch` (save/restore registers, prime a stack) → `Task` (an asymmetric coroutine that switches back to whoever resumed it) → `run`/`spawn` (a round-robin scheduler on a thread-local run queue). No `static mut`. Runs on x86_64, aarch64 (including Apple Silicon) and riscv64. |
 | [`green-tea-arch`](green-tea-arch) | The `arch` layer on its own: `Context` and `swap_context` for each architecture. `no_std`, so v2 and the kernels share it. |
+| [`green-tea-capabilities`](green-tea-capabilities) | Build-time Green/Black base profiles, additive White selection, and explicit hardware/runtime guarantees. |
 | [`green-tea-pool`](allocators/pool) | Pools of fixed-size blocks, two ways: a bitmap and an intrusive free list. `no_std`; the kernels' task stacks come from one. |
 | [`green-tea-fit`](allocators/fit) | An allocator for blocks of any size: a free list searched first-fit, next-fit or best-fit, with boundary tags to merge freed neighbours. `no_std`. Also a binary buddy system and TLSF, which is the kernels' heap, and replays recorded traces of allocations against each policy, and measures the fragmentation. |
 | [`green-tea-kmem`](allocators/kmem) | What a kernel allocates for itself with: page frames from a buddy system that keeps its records in a table, apart from the pages, and slab caches of constructed objects on top. `no_std`; the kernels' task records come from one. |
@@ -34,12 +35,71 @@ under `allocators/`, `drivers/` and `kernels/`, respectively:
 | [`green-tea-smr`](green-tea-smr) | Safe memory reclamation: a lock-free stack and queue with their nodes on the heap, and when a node they have unlinked may be freed, by epochs and by hazard pointers. `no_std`; its tests run on the host with real threads. |
 | [`drivers/`](drivers) | The device drivers, one crate each, which know their device but not the machine: serial ports (16550, PL011), QEMU's fw_cfg and ramfb, drawing on a framebuffer, PCI through ECAM, virtio (MMIO and PCI transports, split virtqueues), virtio-blk, and for physical PCs Multiboot2, ACPI, a PS/2 keyboard, a USB keyboard over xHCI and an NVMe disk. |
 | [`green-tea-bare`](green-tea-bare) | What the images share below their schedulers: boot code per board behind the `Platform` and `TimerInterrupt` traits (timers, interrupts, paging, and where each device is), plus a heap, task stacks, and platform services. |
+| [`green-tea-memory`](green-tea-memory) | Checked physical ranges, unique ownership claims, residency requests, and explicit permission requests shared by memory backends. |
+| [`green-tea-dma`](drivers/dma) | Fixed-capacity DMA domains that retain owned buffers through mapping, quiescence, revocation, and teardown; Intel VT-d helpers support a dedicated QEMU proof. |
+| [`green-tea-black`](kernels/black) | An x86_64 Black Tea proof image: ring-3 execution, mediated 8042 input on PC, denied kernel/port/sibling-page access, and contained process faults. |
 | [`green-tea-scheduler-coop`](schedulers/coop) | Bare-metal task records, cooperative task operations, a round-robin runtime, and scheduler-aware console input. It depends on `green-tea-bare`; the bare-metal support crate does not depend on it. |
 | [`green-tea-scheduler-preempt`](schedulers/preempt) | Timer-preemptive `run`, `spawn`, `sleep_ms`, and `yield_now` operations layered on the cooperative scheduler, with interrupt-safe task transitions and per-slice timer management. |
+| [`green-tea-rt`](schedulers/rt) | Host-testable fixed-priority policy: bitmap ready selection, deadline heap, latched events, transitive priority inheritance, constrained-deadline analysis, and miss accounting. |
+| [`green-tea-rt-bare`](schedulers/rt-bare) | Preallocated bare-metal runtime with direct switching, timer preemption, timed sleeps, event waits, and interrupt-off instrumentation. |
+| [`green-tea-rt-kernel`](kernels/rt) | Green+White QEMU demonstration of preemption, timer/event wakeups, priority inheritance, and synthetic admission/miss checks on three architectures. |
+| [`green-tea-latency`](kernels/latency) | An x86_64 measurement image that records fixed-capacity APIC-countdown and capability-checked TSC-deadline timer latency histograms. |
 | [`green-tea-coop`](kernels/coop) | A bare-metal kernel for QEMU on riscv64, aarch64 and x86_64 whose tasks yield to each other, so you can watch the context switches on screen. |
 | [`green-tea-preempt`](kernels/preempt) | The same, but the tasks never yield: a timer interrupt preempts them. One task sleeps instead, and costs no time slices. |
 | [`green-tea-shell`](kernels/shell) | A kernel with a small shell on the serial console. Each command allocates its working memory from the heap, block by block, or from an arena that is reset after every command. |
 | [`xtask`](xtask) | `cargo xtask test` runs v2 across targets under qemu; `cargo xtask kernel` boots the kernels everywhere they run; `cargo xtask shell` boots the shell on your terminal. |
+
+## Tea configurations
+
+The images compose shared components at build time; they do not choose a different OS at
+boot. Green is the default profile for existing images: lightweight tasks share the
+kernel's address space and are not isolated processes. Black adds protected processes; the
+first x86_64 proof is a small single-process-at-a-time runtime with a mediated 8042 input
+service, not a general process API or driver framework. White adds realtime execution to
+either Green or Black and is not a synonym for process protection.
+
+The `green-tea-capabilities` crate makes profile requirements explicit. Green x86_64 and
+RISC-V builds report page tables, guard pages and demand paging; AArch64 runs with the MMU
+off and reports none of those. The x86_64 Black build additionally reports protected address
+spaces, demonstrated by `green-tea-black`; Black on RISC-V or AArch64 fails its startup
+capability check. General memory-region permission requests and DMA isolation remain
+unsupported. White's scheduler runtime is available in `green-tea-rt-kernel`; Black+White
+process/runtime integration is still rejected. Page tables alone do not imply process
+isolation, and a DMA-capable driver must separately require DMA isolation before assignment.
+
+`green-tea-dma` defines the ownership and backend contract. A dedicated PC test image uses a
+narrow Intel VT-d backend with QEMU's EDU device to check allowed DMA, blocked writes and
+revocation with correlated faults. This proof has not been validated on a physical IOMMU or
+integrated into general device assignment; `DmaIsolation` is not reported and Black still
+refuses xHCI, NVMe, and PCI virtio bus-master assignment. PCI memory decoding no longer
+implicitly enables bus mastering. Green retains its trusted in-kernel identity-DMA path behind
+an unsafe authorization; fake-backend tests cover domain lifecycle and bounded mappings.
+
+`green-tea-memory` describes nonempty, aligned, overflow-checked physical ranges. Its
+`OwnedRange` token is non-copyable and lifetime-bound, but intentionally exposes no safe raw
+memory dereference and does not itself allocate or free storage. The board boot check validates
+the linker-reserved heap and stack ranges: resident memory is valid even on the MMU-off
+AArch64 backend, while demand paging, unmapped guards, and explicit permissions each require
+their corresponding reported capability. The page-frame allocator, heap range, and task-stack
+slots now use these checked range contracts; their requests fail explicitly when a guarantee
+is unavailable. Legacy always-mapped page-query behavior remains separate and is not treated
+as evidence of protection.
+
+On the x86_64 PC board, `Pc::claim_user_i8042` grants exclusive controller ownership through
+a non-forgeable lease. The broker reads raw non-auxiliary scan codes in the IRQ handler into a
+bounded 31-byte queue; only a process created with a borrow of that live lease can use the
+`GET_SCAN_CODE` syscall, whose wait is capped at five seconds. User processes still cannot
+access ports directly. The QEMU protected-image test decodes the set-1 `A` make code in ring
+3, crashes a leased process to check containment and cleanup, then checks the existing
+kernel polling path. The full `Decoder` remains on the in-kernel keyboard path; this is a
+narrow driver proof, not a complete user-space driver or general IPC framework.
+
+Image profiles are Cargo features: `green` and `black` select the base, while `white` is
+additive. Use `--no-default-features --features black` to select Black; Green+White uses
+`--features white` on `green-tea-rt-kernel`. Other images requesting White without the RT
+runtime fail their startup capability check. Black+White is rejected because process/runtime
+integration is not implemented. Green and Black cannot be selected together. The 8042 proof
+does not yet provide a general user-space driver framework or IOMMU enforcement.
 
 Each version has two demos: `coop-2-*` drives two tasks with a hand-written loop, and
 `coop-n-*` uses the scheduler.
@@ -73,6 +133,12 @@ sudo apt install qemu-system-misc qemu-system-arm qemu-system-x86
 rustup target add riscv64gc-unknown-none-elf aarch64-unknown-none x86_64-unknown-none
 cargo xtask kernel                    # one QEMU window per kernel and architecture, all at once
 cargo xtask kernel --kernel preempt   # just the preemptive kernel
+cargo xtask kernel --kernel protected # x86_64 protected-process demonstration
+cargo xtask kernel --board pc --kernel protected --headless # includes mediated PS/2 input checks
+cargo xtask kernel --board pc --kernel dma --release --headless # QEMU VT-d/EDU proof
+cargo xtask kernel --kernel rt --headless # fixed-priority White Tea regression on all targets
+cargo xtask kernel --kernel latency   # 8192 countdown timer samples on x86_64 QEMU
+cargo xtask kernel --kernel latency-deadline  # same workload, requesting TSC-deadline mode
 cargo xtask kernel --kernel overflow  # the guard page test (riscv64, x86_64)
 cargo xtask kernel --kernel disk      # the virtio-blk test
 cargo xtask kernel --kernel memmap    # where the linker put each section
@@ -121,6 +187,37 @@ the machine before it boots. USB hubs and USB disks aren't supported.
 
 A build supports 8 CPUs unless told otherwise: `GREEN_TEA_MAX_CPUS=32 cargo xtask kernel ...`
 (1 to 256). Each one costs 16 KiB of fault stack.
+
+### Measuring timer latency
+
+The latency image samples 8192 timer callbacks at 1 ms intervals and prints a 1 µs-bin
+histogram in eight compact rows (including empty bins), overruns, skipped ticks, maximum
+lateness, and unexplained timer-clock gaps.
+The `latency` workload requests APIC countdown mode; `latency-deadline` requests TSC-deadline
+mode and falls back to countdown with an explicit unsupported message if the CPU, invariant
+TSC, or board clock does not permit it. The image reports the build mode, logical CPU and
+APIC ID, clock rate, and whether an SMI counter is available. The current implementation
+reports the SMI counter unavailable because it has no safe, portable capability probe.
+
+For physical validation, first build and boot the countdown image, then capture and review
+that baseline before choosing any latency target. Only after the baseline is recorded should
+you boot the deadline image for a like-for-like comparison. Build each image separately in
+release mode. The PC board build also boots in QEMU with UEFI for regression checks; those
+QEMU timings are not hardware results.
+
+```sh
+cargo xtask kernel --board pc --kernel latency --release --headless
+# Copy target/kernel/pc/latency-x86_64/EFI to a FAT USB stick and boot it on the laptop.
+cargo xtask kernel --board pc --kernel latency-deadline --release --headless
+# Copy target/kernel/pc/latency-deadline-x86_64/EFI to the same or another FAT USB stick.
+```
+
+Disable Secure Boot, boot the selected UEFI USB image, and capture the complete serial or
+screen output. Keep the laptop on the same power profile and firmware configuration for both
+runs; record the image mode, release build, reported CPU/APIC ID, sample count, histogram,
+and any unsupported counters. Do not select a numerical latency target until the countdown
+baseline has been supplied and reviewed. A TSC gap is unexplained lost time, not proof of an
+SMI, and measured latency is not a guaranteed bound.
 
 ### Cooperative: green-tea-coop
 

@@ -12,6 +12,8 @@ phase, and QEMU's timings are never reported as results.
 ## What we have
 
 - Tasks that can be preempted by a timer (`green-tea-preempt`).
+- A separate White fixed-priority policy and preallocated bare runtime (`schedulers/rt`,
+  `schedulers/rt-bare`), with a QEMU demonstration at `kernels/rt`.
 - Allocators whose time per operation is bounded: TLSF, pools and slabs.
 - No background services, so nothing runs that we didn't start.
 - Starting several CPUs, with their APIC ids from ACPI.
@@ -23,7 +25,7 @@ phase, and QEMU's timings are never reported as results.
 
 | Today | Why it breaks a realtime promise |
 |---|---|
-| Round-robin scheduling (`runtime.rs`) | No priorities: an urgent task waits its turn behind every other task |
+| Existing teaching schedulers use round-robin (`schedulers/coop`, `schedulers/preempt`) | No priorities there: an urgent task waits its turn behind every other task; White uses a separate runtime |
 | Sleepers in an unsorted `Vec`, scanned on every switch | The cost of a switch grows with the number of sleeping tasks |
 | The run queue is a `VecDeque`, and sleeping pushes on a `Vec` | Either can allocate during a switch |
 | Every switch goes through a scheduler task, with interrupts off | Adds a second context switch, and the preempt demo draws on the screen in that window |
@@ -75,7 +77,7 @@ and timer setup that the `latency` kernel depends on work on the real machine.
 1. **An exact timer.** Use TSC-deadline mode, falling back to the APIC countdown, and check
    that the TSC is invariant (an open defect in Appendix C). Pass: phase 0's histogram
    gets narrower.
-2. **The scheduler.** Priorities, constant-time selection, sorted timers, direct task-to-task
+2. **The scheduler.** Priorities, constant-time selection, a bounded timer heap, direct task-to-task
    switches, and no spinning with interrupts off while a task sleeps. Pass: a high-priority
    task preempts a busy one, and a task waiting for a key wakes while another sleeps.
 3. **Locks.** A mutex with priority inheritance, and a measure of the longest time interrupts
@@ -97,3 +99,24 @@ and timer setup that the `latency` kernel depends on work on the real machine.
    come later as a second policy, and comparing the two would make a good chapter.
 
 Decided: the kernel runs on real hardware, even where it is used for teaching.
+
+## Implementation status
+
+| Phase | Implementation | Laptop gate |
+|---|---|---|
+| 0. Measure first | `kernels/latency` records 8192 absolute-deadline samples using APIC countdown mode. | Pending user countdown histogram. |
+| 1. An exact timer | Capability-checked TSC-deadline mode is available on x86_64 when the board clock is TSC and the CPU reports deadline support plus invariant TSC; otherwise the image reports the reason and uses countdown fallback. | Pending a like-for-like laptop comparison; no latency target has been selected. |
+| 2. Scheduler | `green-tea-rt` has bounded bitmap/FIFO ready queues, a bounded timer heap, latched events and task-state checks. `green-tea-rt-bare` directly switches preallocated tasks and provides timer preemption and timed sleep. `kernels/rt` verifies timer wakeups and medium-task preemption in QEMU on all three architectures. Device/key wake integration is not implemented. | Pending user high-priority preemption and key-wakeup evidence; QEMU is regression-only. |
+| 3. Locks | Bounded mutex state supports transitive priority inheritance and restoration. The QEMU image exercises a sleeping low-priority owner, a blocked high-priority waiter and medium-priority interference; it reports the largest observed interrupt-disabled interval in timer ticks. | Pending user inversion and interrupt-off-duration evidence; QEMU numbers are not laptop measurements or hard bounds. |
+| 4. Device interrupts | PCI MSI/MSI-X completion and task-context device wakeups are not implemented; existing PC legacy keyboard IRQs remain in the platform path. | Not started. |
+| 5. Memory | Realtime-task prefaulting and task-context fault accounting are not implemented. | Not started. |
+| 6. Isolation | Dedicated-core selection, IRQ routing away from the realtime CPU, and bounded cross-core handoff are not implemented. | Not started. |
+| 7. Admission | `green-tea-rt` has checked constrained-deadline response-time analysis and deadline-miss accounting tests. `kernels/rt` exercises synthetic feasible/infeasible sets and one synthetic miss; it does not yet admit live task registrations or observe real job releases. | Pending a live admission/miss scenario and user-supplied laptop evidence. |
+
+The histogram is collected in a fixed-size structure; the interrupt handler does not allocate
+or print. The White scheduler's counters and QEMU runs do not establish a timing target or a
+physical bound. The x86 Q35 board uses HPET as its platform clock, so TSC-deadline mode is
+unavailable there; the PC board uses the TSC. No safe, portable SMI-counter capability probe
+is currently implemented, so the image reports that counter as unavailable. TSC gaps are
+reported only as unexplained gaps and are not proof that an SMI occurred. Host and QEMU
+checks only verify functionality; they do not pass either physical-laptop gate.
