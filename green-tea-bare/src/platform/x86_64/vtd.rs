@@ -6,7 +6,9 @@ use core::arch::x86_64::__cpuid;
 use core::hint::spin_loop;
 use core::ops::RangeInclusive;
 use core::ptr::{read_volatile, write_volatile};
-use green_tea_acpi::dmar::{DmarScopeOwner, DmarScopeType, DmarTable};
+use green_tea_acpi::dmar::{
+    DmarScopeOwner, DmarScopeType, DmarTable, PciFunctionInfo, PciRequesterId,
+};
 use green_tea_dma::intel::{self, Capabilities as VtdCapabilities};
 use green_tea_dma::{
     DeviceId, DmaBufferOwner, DmaDomain, DmaError, DmaPermissions, IommuBackend, PAGE_SIZE,
@@ -50,6 +52,7 @@ const SOURCE_IOVA: usize = 0x1000;
 const DESTINATION_IOVA: usize = 0x2000;
 const READ_ONLY_IOVA: usize = 0x3000;
 const TRANSFER_BYTES: usize = 32;
+const MAX_TEST_PCI_FUNCTIONS: usize = 256;
 
 #[repr(C, align(4096))]
 struct AlignedPage([u8; PAGE_SIZE]);
@@ -119,9 +122,42 @@ pub fn run_edu_dma_test(
         return Err("DMAR topology is outside the single-unit test profile");
     }
 
+    let placeholder = PciFunctionInfo::endpoint(PciRequesterId {
+        segment: u16::MAX,
+        bus: 0,
+        device: 0,
+        function: 0,
+    });
+    let mut topology = [placeholder; MAX_TEST_PCI_FUNCTIONS];
+    let mut topology_count = 0;
+    let mut topology_overflow = false;
+    let mut has_bridge = false;
     let mut edu = None;
     let mut duplicate_edu = false;
     ecam.for_each_function_on(buses.clone(), |function| {
+        if topology_count == topology.len() {
+            topology_overflow = true;
+        } else {
+            let requester = PciRequesterId {
+                segment: 0,
+                bus: function.bus,
+                device: function.device,
+                function: function.function,
+            };
+            let header_type = ecam.read_u8(function, 0x0e) & 0x7f;
+            has_bridge |= header_type != 0;
+            topology[topology_count] = match header_type {
+                0 => PciFunctionInfo::endpoint(requester),
+                1 => PciFunctionInfo::bridge(
+                    requester,
+                    ecam.read_u8(function, 0x18),
+                    ecam.read_u8(function, 0x19),
+                    ecam.read_u8(function, 0x1a),
+                ),
+                other => PciFunctionInfo::other(requester, other),
+            };
+            topology_count += 1;
+        }
         if ecam.vendor_id(function) == EDU_VENDOR && ecam.device_id(function) == EDU_DEVICE {
             if edu
                 .replace(function)
@@ -132,28 +168,26 @@ pub fn run_edu_dma_test(
         }
     });
     let edu = edu.ok_or("QEMU EDU DMA endpoint was not found")?;
+    if topology_overflow {
+        return Err("PCI topology exceeds the bounded QEMU proof inventory");
+    }
     if duplicate_edu || edu.bus != 0 {
         return Err("EDU must be a unique function directly on PCI bus zero");
     }
-    let mut has_bridge = false;
-    ecam.for_each_function_on(buses.clone(), |function| {
-        has_bridge |= ecam.is_bridge(function)
-    });
     if has_bridge {
-        return Err("the QEMU proof profile requires every PCI device directly on bus zero");
+        return Err("the QEMU proof profile supports only endpoint functions, without PCI bridges");
     }
-    let edu_is_scoped = dmar
-        .scopes()
-        .any(|scope| {
-            scope.owner == DmarScopeOwner::RemappingUnit(0)
-                && scope.kind == DmarScopeType::Endpoint
-                && scope.start_bus == edu.bus
-                && scope.path_len == 1
-                && scope.path[0].device == edu.device
-                && scope.path[0].function == edu.function
-        });
-    if !dmar.remapping_units()[0].include_all && !edu_is_scoped {
-        return Err("EDU is not explicitly scoped to the discovered VT-d unit");
+    let edu_requester = PciRequesterId {
+        segment: 0,
+        bus: edu.bus,
+        device: edu.device,
+        function: edu.function,
+    };
+    let unit = dmar
+        .resolve_remapping_unit(edu_requester, &topology[..topology_count])
+        .map_err(|_| "EDU could not be resolved to one unambiguous VT-d unit")?;
+    if unit != 0 {
+        return Err("EDU is not routed to the single-unit QEMU proof remapper");
     }
     let mut bus_master_left_enabled = false;
     ecam.for_each_function_on(buses.clone(), |function| {
