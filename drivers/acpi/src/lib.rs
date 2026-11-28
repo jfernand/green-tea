@@ -4,6 +4,8 @@
 
 #![no_std]
 
+pub mod dmar;
+
 /// How the tables are read, so that the tests can use a fake memory.
 pub trait Memory {
     /// Copy the bytes at physical address `addr`. `false` if they can't be reached.
@@ -15,7 +17,10 @@ pub struct Identity4G;
 
 impl Memory for Identity4G {
     fn read(&self, addr: u64, out: &mut [u8]) -> bool {
-        if addr.checked_add(out.len() as u64).is_none_or(|end| end > 1 << 32) {
+        if addr
+            .checked_add(out.len() as u64)
+            .is_none_or(|end| end > 1 << 32)
+        {
             return false;
         }
         // SAFETY: the board maps the first 4 GiB, and firmware tables aren't written.
@@ -29,15 +34,25 @@ const MAX_TABLE: usize = 8192;
 const HEADER: usize = 36;
 
 fn sum(bytes: &[u8]) -> u8 {
-    bytes.iter().fold(0, |a, b| a.wrapping_add(*b))
+    bytes
+        .iter()
+        .fold(0, |a, b| a.wrapping_add(*b))
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        b.get(at..at + 4)?
+            .try_into()
+            .ok()?,
+    ))
 }
 
 fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+    Some(u64::from_le_bytes(
+        b.get(at..at + 8)?
+            .try_into()
+            .ok()?,
+    ))
 }
 
 /// An IO APIC, from the MADT.
@@ -69,12 +84,19 @@ impl<M: Memory> Acpi<M> {
         if rsdp.get(..8)? != b"RSD PTR " || sum(rsdp.get(..20)?) != 0 {
             return None;
         }
-        let mut acpi = Acpi { memory, root: u64::from(u32_at(rsdp, 16)?), entry: 4 }; // the RSDT
+        let mut acpi = Acpi {
+            memory,
+            root: u64::from(u32_at(rsdp, 16)?),
+            entry: 4,
+        }; // the RSDT
         if rsdp[15] >= 2 && rsdp.len() >= 36 && sum(&rsdp[..36]) == 0 {
             // The XSDT, as long as we can read it: it may be above the memory we map.
             let xsdt = u64_at(rsdp, 24)?;
             let mut buf = [0u8; MAX_TABLE];
-            if acpi.table(xsdt, &mut buf).is_some() {
+            if acpi
+                .table(xsdt, &mut buf)
+                .is_some()
+            {
                 (acpi.root, acpi.entry) = (xsdt, 8);
             }
         }
@@ -84,11 +106,18 @@ impl<M: Memory> Acpi<M> {
     /// Read the table at `addr` into `buf`, and return it if its checksum is right.
     fn table<'b>(&self, addr: u64, buf: &'b mut [u8; MAX_TABLE]) -> Option<&'b [u8]> {
         let mut header = [0u8; HEADER];
-        if !self.memory.read(addr, &mut header) {
+        if !self
+            .memory
+            .read(addr, &mut header)
+        {
             return None;
         }
         let len = u32_at(&header, 4)? as usize;
-        if !(HEADER..=MAX_TABLE).contains(&len) || !self.memory.read(addr, &mut buf[..len]) {
+        if !(HEADER..=MAX_TABLE).contains(&len)
+            || !self
+                .memory
+                .read(addr, &mut buf[..len])
+        {
             return None;
         }
         (sum(&buf[..len]) == 0).then_some(&buf[..len])
@@ -98,11 +127,21 @@ impl<M: Memory> Acpi<M> {
     fn find(&self, signature: &[u8; 4]) -> Option<u64> {
         let mut root = [0u8; MAX_TABLE];
         let root = self.table(self.root, &mut root)?;
-        root[HEADER..].chunks_exact(self.entry).find_map(|e| {
-            let addr = if self.entry == 8 { u64_at(e, 0)? } else { u64::from(u32_at(e, 0)?) };
-            let mut header = [0u8; 4];
-            (self.memory.read(addr, &mut header) && &header == signature).then_some(addr)
-        })
+        root[HEADER..]
+            .chunks_exact(self.entry)
+            .find_map(|e| {
+                let addr = if self.entry == 8 {
+                    u64_at(e, 0)?
+                } else {
+                    u64::from(u32_at(e, 0)?)
+                };
+                let mut header = [0u8; 4];
+                (self
+                    .memory
+                    .read(addr, &mut header)
+                    && &header == signature)
+                    .then_some(addr)
+            })
     }
 
     /// Put the id of each usable local APIC in `ids`, in the MADT's order, with the boot
@@ -110,8 +149,15 @@ impl<M: Memory> Acpi<M> {
     pub fn apic_ids(&self, boot: u32, ids: &mut [u32]) -> usize {
         const ENABLED: u32 = 1;
         let mut buf = [0u8; MAX_TABLE];
-        let Some(madt) = self.find(b"APIC").and_then(|a| self.table(a, &mut buf)) else { return 0 };
-        let Some(first) = ids.first_mut() else { return 0 };
+        let Some(madt) = self
+            .find(b"APIC")
+            .and_then(|a| self.table(a, &mut buf))
+        else {
+            return 0;
+        };
+        let Some(first) = ids.first_mut() else {
+            return 0;
+        };
         *first = boot;
         let mut count = 1;
         let mut at = HEADER + 8;
@@ -120,7 +166,10 @@ impl<M: Memory> Acpi<M> {
                 break;
             }
             let found = match kind {
-                0 => madt.get(at + 3).map(|&id| u32::from(id)).zip(u32_at(madt, at + 4)),
+                0 => madt
+                    .get(at + 3)
+                    .map(|&id| u32::from(id))
+                    .zip(u32_at(madt, at + 4)),
                 9 => u32_at(madt, at + 4).zip(u32_at(madt, at + 8)),
                 _ => None,
             };
@@ -160,7 +209,12 @@ impl<M: Memory> Acpi<M> {
     pub fn io_apics(&self, out: &mut [IoApicEntry]) -> usize {
         const IO_APIC: u8 = 1;
         let mut buf = [0u8; MAX_TABLE];
-        let Some(madt) = self.find(b"APIC").and_then(|a| self.table(a, &mut buf)) else { return 0 };
+        let Some(madt) = self
+            .find(b"APIC")
+            .and_then(|a| self.table(a, &mut buf))
+        else {
+            return 0;
+        };
         let mut count = 0;
         let mut at = HEADER + 8;
         while let (Some(&kind), Some(&len)) = (madt.get(at), madt.get(at + 1)) {
@@ -169,7 +223,8 @@ impl<M: Memory> Acpi<M> {
             }
             if kind == IO_APIC
                 && count < out.len()
-                && let (Some(address), Some(first_gsi)) = (u32_at(madt, at + 4), u32_at(madt, at + 8))
+                && let (Some(address), Some(first_gsi)) =
+                    (u32_at(madt, at + 4), u32_at(madt, at + 8))
             {
                 out[count] = IoApicEntry { address, first_gsi };
                 count += 1;
@@ -186,9 +241,18 @@ impl<M: Memory> Acpi<M> {
         const ISA_BUS: u8 = 0;
         const LOW: u16 = 3; // in the polarity field; 0 and 1 are the bus's default and high
         const LEVEL: u16 = 3; // in the trigger field
-        let default = IsaRoute { gsi: u32::from(irq), active_low: false, level: false };
+        let default = IsaRoute {
+            gsi: u32::from(irq),
+            active_low: false,
+            level: false,
+        };
         let mut buf = [0u8; MAX_TABLE];
-        let Some(madt) = self.find(b"APIC").and_then(|a| self.table(a, &mut buf)) else { return default };
+        let Some(madt) = self
+            .find(b"APIC")
+            .and_then(|a| self.table(a, &mut buf))
+        else {
+            return default;
+        };
         let mut at = HEADER + 8;
         while let (Some(&kind), Some(&len)) = (madt.get(at), madt.get(at + 1)) {
             if len < 2 {
@@ -197,10 +261,17 @@ impl<M: Memory> Acpi<M> {
             if kind == OVERRIDE
                 && madt.get(at + 2) == Some(&ISA_BUS)
                 && madt.get(at + 3) == Some(&irq)
-                && let (Some(gsi), Some(flags)) =
-                    (u32_at(madt, at + 4), madt.get(at + 8..at + 10).map(|f| u16::from_le_bytes([f[0], f[1]])))
+                && let (Some(gsi), Some(flags)) = (
+                    u32_at(madt, at + 4),
+                    madt.get(at + 8..at + 10)
+                        .map(|f| u16::from_le_bytes([f[0], f[1]])),
+                )
             {
-                return IsaRoute { gsi, active_low: flags & 3 == LOW, level: flags >> 2 & 3 == LEVEL };
+                return IsaRoute {
+                    gsi,
+                    active_low: flags & 3 == LOW,
+                    level: flags >> 2 & 3 == LEVEL,
+                };
             }
             at += len as usize;
         }
@@ -211,10 +282,14 @@ impl<M: Memory> Acpi<M> {
     pub fn ecam(&self) -> Option<(u64, core::ops::RangeInclusive<u8>)> {
         let mut buf = [0u8; MAX_TABLE];
         let mcfg = self.table(self.find(b"MCFG")?, &mut buf)?;
-        mcfg.get(HEADER + 8..)?.as_chunks::<16>().0.iter().find_map(|e| {
-            let segment = u16::from_le_bytes([e[8], e[9]]);
-            (segment == 0 && e[10] <= e[11]).then(|| (u64_at(e, 0).unwrap_or(0), e[10]..=e[11]))
-        })
+        mcfg.get(HEADER + 8..)?
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .find_map(|e| {
+                let segment = u16::from_le_bytes([e[8], e[9]]);
+                (segment == 0 && e[10] <= e[11]).then(|| (u64_at(e, 0).unwrap_or(0), e[10]..=e[11]))
+            })
     }
 
     /// The HPET's address.
@@ -222,7 +297,10 @@ impl<M: Memory> Acpi<M> {
         let mut buf = [0u8; MAX_TABLE];
         let table = self.table(self.find(b"HPET")?, &mut buf)?;
         // A generic address at offset 40: space id 0 is memory, and its address is 4 on.
-        (*table.get(40)? == 0).then(|| u64_at(table, 44)).flatten().filter(|&a| a != 0)
+        (*table.get(40)? == 0)
+            .then(|| u64_at(table, 44))
+            .flatten()
+            .filter(|&a| a != 0)
     }
 
     /// The DSDT's 36-byte header, which identifies the firmware: the FADT's 64-bit pointer
@@ -230,9 +308,15 @@ impl<M: Memory> Acpi<M> {
     pub fn dsdt_header(&self) -> Option<[u8; HEADER]> {
         let mut buf = [0u8; MAX_TABLE];
         let fadt = self.table(self.find(b"FACP")?, &mut buf)?;
-        let address = u64_at(fadt, 140).filter(|&a| a != 0).or_else(|| u32_at(fadt, 40).map(u64::from))?;
+        let address = u64_at(fadt, 140)
+            .filter(|&a| a != 0)
+            .or_else(|| u32_at(fadt, 40).map(u64::from))?;
         let mut header = [0u8; HEADER];
-        (self.memory.read(address, &mut header) && &header[..4] == b"DSDT").then_some(header)
+        (self
+            .memory
+            .read(address, &mut header)
+            && &header[..4] == b"DSDT")
+            .then_some(header)
     }
 
     /// The I/O port of the power management timer, which counts at 3.579545 MHz.
@@ -241,12 +325,26 @@ impl<M: Memory> Acpi<M> {
         let fadt = self.table(self.find(b"FACP")?, &mut buf)?;
         // X_PM_TMR_BLK, a generic address at 208, replaces the old field if it is a port.
         const SYSTEM_IO: u8 = 1;
-        let extended = (fadt.get(208) == Some(&SYSTEM_IO)).then(|| u64_at(fadt, 212)).flatten();
+        let extended = (fadt.get(208) == Some(&SYSTEM_IO))
+            .then(|| u64_at(fadt, 212))
+            .flatten();
         extended
             .filter(|&p| p != 0)
             .or_else(|| u32_at(fadt, 76).map(u64::from))
             .filter(|&p| p != 0 && p <= 0xffff)
             .map(|p| p as u16)
+    }
+
+    /// Parse the checksum-verified DMAR table, if firmware publishes one.
+    pub fn dmar(&self) -> Result<Option<dmar::DmarTable>, dmar::DmarError> {
+        let Some(address) = self.find(b"DMAR") else {
+            return Ok(None);
+        };
+        let mut buf = [0u8; MAX_TABLE];
+        let bytes = self
+            .table(address, &mut buf)
+            .ok_or(dmar::DmarError::InvalidTable)?;
+        dmar::DmarTable::parse(bytes).map(Some)
     }
 }
 
@@ -262,12 +360,14 @@ mod tests {
 
     impl Memory for &Fake {
         fn read(&self, addr: u64, out: &mut [u8]) -> bool {
-            self.0.get(&addr).is_some_and(|t| {
-                t.len() >= out.len() && {
-                    out.copy_from_slice(&t[..out.len()]);
-                    true
-                }
-            })
+            self.0
+                .get(&addr)
+                .is_some_and(|t| {
+                    t.len() >= out.len() && {
+                        out.copy_from_slice(&t[..out.len()]);
+                        true
+                    }
+                })
         }
     }
 
@@ -296,10 +396,59 @@ mod tests {
         let mut pointers = Vec::new();
         for (addr, t) in tables {
             pointers.extend(addr.to_le_bytes());
-            fake.0.insert(*addr, t.clone());
+            fake.0
+                .insert(*addr, t.clone());
         }
-        fake.0.insert(0x1000, table(b"XSDT", &pointers));
+        fake.0
+            .insert(0x1000, table(b"XSDT", &pointers));
         fake
+    }
+
+    fn dmar() -> Vec<u8> {
+        let mut body = std::vec![0u8; 12];
+        body[0] = 38;
+        body[1] = 5;
+        let mut unit = std::vec![0u8; 16];
+        unit[2..4].copy_from_slice(&16u16.to_le_bytes());
+        unit[4] = 1;
+        unit[8..16].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        body.extend(unit);
+        table(b"DMAR", &body)
+    }
+
+    #[test]
+    fn discovers_the_checksum_verified_dmar_table() {
+        let fake = with(&[(0x2000, dmar())]);
+        let acpi = Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap();
+        let parsed = acpi
+            .dmar()
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.host_address_width(), 39);
+        assert_eq!(
+            parsed
+                .remapping_units()
+                .len(),
+            1
+        );
+        assert_eq!(parsed.remapping_units()[0].register_base, 0xfed9_0000);
+    }
+
+    #[test]
+    fn absent_or_bad_checksum_dmar_is_not_reported_as_usable() {
+        let fake = with(&[]);
+        let acpi = Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap();
+        assert_eq!(
+            acpi.dmar()
+                .unwrap(),
+            None
+        );
+
+        let mut bad = dmar();
+        bad[9] ^= 1;
+        let fake = with(&[(0x2000, bad)]);
+        let acpi = Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap();
+        assert_eq!(acpi.dmar(), Err(dmar::DmarError::InvalidTable));
     }
 
     fn lapic(id: u8, flags: u32) -> Vec<u8> {
@@ -362,7 +511,10 @@ mod tests {
         hpet[8..16].copy_from_slice(&0xfed0_0000u64.to_le_bytes());
         let mut fadt = std::vec![0u8; 80];
         fadt[40..44].copy_from_slice(&0x608u32.to_le_bytes());
-        let fake = with(&[(0x2000, table(b"HPET", &hpet)), (0x3000, table(b"FACP", &fadt))]);
+        let fake = with(&[
+            (0x2000, table(b"HPET", &hpet)),
+            (0x3000, table(b"FACP", &fadt)),
+        ]);
         let acpi = Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap();
         assert_eq!(acpi.hpet(), Some(0xfed0_0000));
         assert_eq!(acpi.pm_timer_port(), Some(0x608));
@@ -374,7 +526,12 @@ mod tests {
         body[..4].copy_from_slice(&0xfee0_1000u32.to_le_bytes());
         body.extend(lapic(0, 1));
         let fake = with(&[(0x2000, table(b"APIC", &body))]);
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().lapic_address(), Some(0xfee0_1000));
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .lapic_address(),
+            Some(0xfee0_1000)
+        );
     }
 
     #[test]
@@ -385,7 +542,12 @@ mod tests {
         body.extend([5, 12, 0, 0]);
         body.extend(0x1_fee0_0000u64.to_le_bytes());
         let fake = with(&[(0x2000, table(b"APIC", &body))]);
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().lapic_address(), Some(0x1_fee0_0000));
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .lapic_address(),
+            Some(0x1_fee0_0000)
+        );
     }
 
     #[test]
@@ -397,19 +559,34 @@ mod tests {
             body.extend([0, last, 0, 0, 0, 0]);
         }
         let fake = with(&[(0x2000, table(b"MCFG", &body))]);
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().ecam(), Some((0xe000_0000, 0..=0x7f)));
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .ecam(),
+            Some((0xe000_0000, 0..=0x7f))
+        );
     }
 
     #[test]
     fn a_machine_without_mcfg_has_no_window() {
         let fake = with(&[(0x2000, madt(&[lapic(0, 1)]))]);
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().ecam(), None);
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .ecam(),
+            None
+        );
     }
 
     #[test]
     fn a_machine_without_an_hpet_says_so() {
         let fake = with(&[(0x2000, madt(&[lapic(0, 1)]))]);
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().hpet(), None);
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .hpet(),
+            None
+        );
     }
 
     #[test]
@@ -418,7 +595,12 @@ mod tests {
         m[9] ^= 1;
         let fake = with(&[(0x2000, m)]);
         let mut ids = [0; 8];
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().apic_ids(0, &mut ids), 0);
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .apic_ids(0, &mut ids),
+            0
+        );
     }
 
     #[test]
@@ -433,8 +615,10 @@ mod tests {
     #[test]
     fn an_unreachable_xsdt_falls_back_to_the_rsdt() {
         let mut fake = Fake::default();
-        fake.0.insert(0x2000, madt(&[lapic(0, 1), lapic(1, 1)]));
-        fake.0.insert(0x3000, table(b"RSDT", &0x2000u32.to_le_bytes()));
+        fake.0
+            .insert(0x2000, madt(&[lapic(0, 1), lapic(1, 1)]));
+        fake.0
+            .insert(0x3000, table(b"RSDT", &0x2000u32.to_le_bytes()));
         let mut r = rsdp_v2(0x1_0000_0000);
         r[16..20].copy_from_slice(&0x3000u32.to_le_bytes());
         r[8] = 0;
@@ -442,7 +626,12 @@ mod tests {
         r[32] = 0;
         r[32] = 0u8.wrapping_sub(sum(&r));
         let mut ids = [0; 8];
-        assert_eq!(Acpi::new(&fake, &r).unwrap().apic_ids(0, &mut ids), 2);
+        assert_eq!(
+            Acpi::new(&fake, &r)
+                .unwrap()
+                .apic_ids(0, &mut ids),
+            2
+        );
     }
 
     #[test]
@@ -452,7 +641,12 @@ mod tests {
         fadt[172] = 1; // system I/O
         fadt[176..184].copy_from_slice(&0x1808u64.to_le_bytes());
         let fake = with(&[(0x3000, table(b"FACP", &fadt))]);
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().pm_timer_port(), Some(0x1808));
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .pm_timer_port(),
+            Some(0x1808)
+        );
     }
 
     #[test]
@@ -461,7 +655,12 @@ mod tests {
         fadt[172] = 1;
         fadt[176..184].copy_from_slice(&0x1808u64.to_le_bytes());
         let fake = with(&[(0x3000, table(b"FACP", &fadt))]);
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().pm_timer_port(), Some(0x1808));
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .pm_timer_port(),
+            Some(0x1808)
+        );
     }
 
     #[test]
@@ -470,7 +669,12 @@ mod tests {
         fadt[40..44].copy_from_slice(&0x608u32.to_le_bytes());
         fadt[176..184].copy_from_slice(&0xfed0_0000u64.to_le_bytes());
         let fake = with(&[(0x3000, table(b"FACP", &fadt))]);
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().pm_timer_port(), Some(0x608));
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .pm_timer_port(),
+            Some(0x608)
+        );
     }
 
     fn io_apic(address: u32, first: u32) -> Vec<u8> {
@@ -489,25 +693,58 @@ mod tests {
 
     #[test]
     fn finds_the_io_apics() {
-        let m = madt(&[lapic(0, 1), io_apic(0xfec0_0000, 0), io_apic(0xfec1_0000, 24)]);
+        let m = madt(&[
+            lapic(0, 1),
+            io_apic(0xfec0_0000, 0),
+            io_apic(0xfec1_0000, 24),
+        ]);
         let fake = with(&[(0x2000, m)]);
         let mut out = [IoApicEntry::default(); 4];
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().io_apics(&mut out), 2);
-        assert_eq!(out[1], IoApicEntry { address: 0xfec1_0000, first_gsi: 24 });
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .io_apics(&mut out),
+            2
+        );
+        assert_eq!(
+            out[1],
+            IoApicEntry {
+                address: 0xfec1_0000,
+                first_gsi: 24
+            }
+        );
     }
 
     #[test]
     fn an_isa_interrupt_without_an_override_keeps_its_number() {
         let fake = with(&[(0x2000, madt(&[lapic(0, 1), isa_override(0, 2, 0)]))]);
-        let route = Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().isa_route(1);
-        assert_eq!(route, IsaRoute { gsi: 1, active_low: false, level: false });
+        let route = Acpi::new(&fake, &rsdp_v2(0x1000))
+            .unwrap()
+            .isa_route(1);
+        assert_eq!(
+            route,
+            IsaRoute {
+                gsi: 1,
+                active_low: false,
+                level: false
+            }
+        );
     }
 
     #[test]
     fn an_override_moves_an_isa_interrupt_and_sets_how_it_signals() {
         let fake = with(&[(0x2000, madt(&[isa_override(4, 20, 0b1111)]))]);
-        let route = Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().isa_route(4);
-        assert_eq!(route, IsaRoute { gsi: 20, active_low: true, level: true });
+        let route = Acpi::new(&fake, &rsdp_v2(0x1000))
+            .unwrap()
+            .isa_route(4);
+        assert_eq!(
+            route,
+            IsaRoute {
+                gsi: 20,
+                active_low: true,
+                level: true
+            }
+        );
     }
 
     #[test]
@@ -516,10 +753,22 @@ mod tests {
         fadt[4..8].copy_from_slice(&0x5000u32.to_le_bytes());
         fadt[104..112].copy_from_slice(&0x6000u64.to_le_bytes());
         let mut fake = with(&[(0x3000, table(b"FACP", &fadt))]);
-        fake.0.insert(0x5000, table(b"DSDT", b"old"));
-        fake.0.insert(0x6000, table(b"DSDT", b"new one"));
-        let header = Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().dsdt_header().unwrap();
-        assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), HEADER as u32 + 7);
+        fake.0
+            .insert(0x5000, table(b"DSDT", b"old"));
+        fake.0
+            .insert(0x6000, table(b"DSDT", b"new one"));
+        let header = Acpi::new(&fake, &rsdp_v2(0x1000))
+            .unwrap()
+            .dsdt_header()
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(
+                header[4..8]
+                    .try_into()
+                    .unwrap()
+            ),
+            HEADER as u32 + 7
+        );
     }
 
     #[test]
@@ -527,8 +776,14 @@ mod tests {
         let mut fadt = std::vec![0u8; 8];
         fadt[4..8].copy_from_slice(&0x5000u32.to_le_bytes());
         let mut fake = with(&[(0x3000, table(b"FACP", &fadt))]);
-        fake.0.insert(0x5000, table(b"SSDT", b""));
-        assert_eq!(Acpi::new(&fake, &rsdp_v2(0x1000)).unwrap().dsdt_header(), None);
+        fake.0
+            .insert(0x5000, table(b"SSDT", b""));
+        assert_eq!(
+            Acpi::new(&fake, &rsdp_v2(0x1000))
+                .unwrap()
+                .dsdt_header(),
+            None
+        );
     }
 
     #[test]
