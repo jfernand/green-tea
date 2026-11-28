@@ -46,6 +46,88 @@ pub enum DmarScopeOwner {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PciRequesterId {
+    pub segment: u16,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+impl PciRequesterId {
+    const fn is_valid(self) -> bool {
+        self.device < 32 && self.function < 8
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PciHeaderType {
+    Endpoint,
+    Bridge,
+    Other(u8),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PciFunctionInfo {
+    pub requester: PciRequesterId,
+    pub header_type: PciHeaderType,
+    pub primary_bus: u8,
+    pub secondary_bus: u8,
+    pub subordinate_bus: u8,
+}
+
+impl PciFunctionInfo {
+    pub const fn endpoint(requester: PciRequesterId) -> Self {
+        Self {
+            requester,
+            header_type: PciHeaderType::Endpoint,
+            primary_bus: 0,
+            secondary_bus: 0,
+            subordinate_bus: 0,
+        }
+    }
+
+    pub const fn bridge(
+        requester: PciRequesterId,
+        primary_bus: u8,
+        secondary_bus: u8,
+        subordinate_bus: u8,
+    ) -> Self {
+        Self {
+            requester,
+            header_type: PciHeaderType::Bridge,
+            primary_bus,
+            secondary_bus,
+            subordinate_bus,
+        }
+    }
+
+    pub const fn other(requester: PciRequesterId, header_type: u8) -> Self {
+        Self {
+            requester,
+            header_type: PciHeaderType::Other(header_type),
+            primary_bus: 0,
+            secondary_bus: 0,
+            subordinate_bus: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmarResolveError {
+    InvalidRequester,
+    InvalidScopePath,
+    RequesterNotFound,
+    ScopeFunctionNotFound,
+    InvalidBridge,
+    IncompleteBridgeTopology,
+    AmbiguousTopology,
+    UnsupportedPciHeader,
+    InvalidReservedRegion,
+    NoRemappingUnit,
+    AmbiguousRemappingUnit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DmarDeviceScope {
     pub owner: DmarScopeOwner,
     pub kind: DmarScopeType,
@@ -211,6 +293,82 @@ impl DmarTable {
             })
     }
 
+    /// Resolve a requester to one explicit DRHD, or to the unique include-all DRHD only if no
+    /// explicit unit covers it. This reports firmware routing, not DMA authorization or proof of
+    /// isolation-group ownership.
+    pub fn resolve_remapping_unit(
+        &self,
+        requester: PciRequesterId,
+        topology: &[PciFunctionInfo],
+    ) -> Result<usize, DmarResolveError> {
+        if !requester.is_valid() {
+            return Err(DmarResolveError::InvalidRequester);
+        }
+        find_function(topology, requester, DmarResolveError::RequesterNotFound)?;
+
+        let mut explicit_match = None;
+        for (index, unit) in self.remapping_units().iter().enumerate() {
+            if unit.segment != requester.segment || unit.include_all {
+                continue;
+            }
+            let end = unit.first_scope + unit.scope_count;
+            let mut matches = false;
+            for scope in self.scopes[unit.first_scope..end].iter().flatten() {
+                if scope_matches(scope, unit.segment, requester, topology)? {
+                    matches = true;
+                    break;
+                }
+            }
+            if matches {
+                if explicit_match.replace(index).is_some() {
+                    return Err(DmarResolveError::AmbiguousRemappingUnit);
+                }
+            }
+        }
+        if let Some(index) = explicit_match {
+            return Ok(index);
+        }
+
+        let mut include_all = None;
+        for (index, unit) in self.remapping_units().iter().enumerate() {
+            if unit.segment == requester.segment && unit.include_all {
+                if include_all.replace(index).is_some() {
+                    return Err(DmarResolveError::AmbiguousRemappingUnit);
+                }
+            }
+        }
+        include_all.ok_or(DmarResolveError::NoRemappingUnit)
+    }
+
+    /// Whether this PCI requester belongs to the firmware-reserved memory region at `index`.
+    /// The caller must separately honor the region's memory ownership and platform semantics.
+    pub fn requester_in_reserved_region(
+        &self,
+        index: usize,
+        requester: PciRequesterId,
+        topology: &[PciFunctionInfo],
+    ) -> Result<bool, DmarResolveError> {
+        if !requester.is_valid() {
+            return Err(DmarResolveError::InvalidRequester);
+        }
+        let region = self
+            .reserved_regions()
+            .get(index)
+            .ok_or(DmarResolveError::InvalidReservedRegion)?;
+        if region.segment != requester.segment {
+            return Ok(false);
+        }
+        find_function(topology, requester, DmarResolveError::RequesterNotFound)?;
+
+        let end = region.first_scope + region.scope_count;
+        for scope in self.scopes[region.first_scope..end].iter().flatten() {
+            if scope_matches(scope, region.segment, requester, topology)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn parse_drhd(&mut self, bytes: &[u8], at: usize, end: usize) -> Result<(), DmarError> {
         if end - at < 16 {
             return Err(DmarError::InvalidStructure);
@@ -360,6 +518,144 @@ impl DmarTable {
     }
 }
 
+fn find_function(
+    topology: &[PciFunctionInfo],
+    requester: PciRequesterId,
+    missing: DmarResolveError,
+) -> Result<PciFunctionInfo, DmarResolveError> {
+    let mut found = None;
+    for function in topology
+        .iter()
+        .filter(|function| function.requester == requester)
+    {
+        if found.replace(*function).is_some() {
+            return Err(DmarResolveError::AmbiguousTopology);
+        }
+    }
+    found.ok_or(missing)
+}
+
+fn validate_bridge(function: PciFunctionInfo) -> Result<(), DmarResolveError> {
+    if function.header_type != PciHeaderType::Bridge
+        || function.primary_bus != function.requester.bus
+        || function.secondary_bus == 0
+        || function.secondary_bus == function.primary_bus
+        || function.secondary_bus > function.subordinate_bus
+    {
+        return Err(DmarResolveError::InvalidBridge);
+    }
+    Ok(())
+}
+
+fn scope_matches(
+    scope: &DmarDeviceScope,
+    segment: u16,
+    requester: PciRequesterId,
+    topology: &[PciFunctionInfo],
+) -> Result<bool, DmarResolveError> {
+    if segment != requester.segment
+        || !matches!(scope.kind, DmarScopeType::Endpoint | DmarScopeType::Bridge)
+    {
+        return Ok(false);
+    }
+    let path_len = usize::from(scope.path_len);
+    if path_len == 0 || path_len > MAX_SCOPE_PATH {
+        return Err(DmarResolveError::InvalidScopePath);
+    }
+
+    let mut bus = scope.start_bus;
+    let mut parent_range = None;
+    let mut final_bridge = None;
+    let mut final_endpoint = None;
+    for (index, path) in scope.path[..path_len].iter().enumerate() {
+        if path.device >= 32 || path.function >= 8 {
+            return Err(DmarResolveError::InvalidScopePath);
+        }
+        let bdf = PciRequesterId {
+            segment,
+            bus,
+            device: path.device,
+            function: path.function,
+        };
+        let function = find_function(topology, bdf, DmarResolveError::ScopeFunctionNotFound)?;
+        let is_last = index + 1 == path_len;
+        let is_bridge_scope = scope.kind == DmarScopeType::Bridge;
+        if is_last && !is_bridge_scope {
+            if function.header_type != PciHeaderType::Endpoint {
+                return Err(DmarResolveError::UnsupportedPciHeader);
+            }
+            final_endpoint = Some(bdf);
+        } else {
+            validate_bridge(function)?;
+            if let Some((parent_start, parent_end)) = parent_range
+                && (bus < parent_start
+                    || bus > parent_end
+                    || function.secondary_bus < parent_start
+                    || function.subordinate_bus > parent_end)
+            {
+                return Err(DmarResolveError::InvalidBridge);
+            }
+            parent_range = Some((function.secondary_bus, function.subordinate_bus));
+            if is_last {
+                final_bridge = Some(function);
+            } else {
+                bus = function.secondary_bus;
+            }
+        }
+    }
+
+    if let Some(endpoint) = final_endpoint {
+        return Ok(endpoint == requester);
+    }
+    let bridge = final_bridge.ok_or(DmarResolveError::InvalidScopePath)?;
+    if bridge.requester == requester {
+        return Ok(true);
+    }
+    if requester.bus < bridge.secondary_bus || requester.bus > bridge.subordinate_bus {
+        return Ok(false);
+    }
+    bus_descends_from(
+        requester.segment,
+        requester.bus,
+        bridge.secondary_bus,
+        bridge.subordinate_bus,
+        topology,
+    )
+}
+
+fn bus_descends_from(
+    segment: u16,
+    mut bus: u8,
+    ancestor: u8,
+    ancestor_subordinate: u8,
+    topology: &[PciFunctionInfo],
+) -> Result<bool, DmarResolveError> {
+    for _ in 0..=u8::MAX {
+        if bus == ancestor {
+            return Ok(true);
+        }
+        let mut parent = None;
+        for function in topology.iter().copied().filter(|function| {
+            function.requester.segment == segment
+                && function.header_type == PciHeaderType::Bridge
+                && function.secondary_bus == bus
+        }) {
+            validate_bridge(function)?;
+            if parent.replace(function).is_some() {
+                return Err(DmarResolveError::AmbiguousTopology);
+            }
+        }
+        let bridge = parent.ok_or(DmarResolveError::IncompleteBridgeTopology)?;
+        if bridge.secondary_bus < ancestor
+            || bridge.subordinate_bus > ancestor_subordinate
+        {
+            return Err(DmarResolveError::InvalidBridge);
+        }
+        bus = bridge.primary_bus;
+    }
+    Err(DmarResolveError::IncompleteBridgeTopology)
+}
+
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
         bytes
@@ -504,6 +800,130 @@ mod tests {
         assert_eq!(
             DmarTable::parse(&table(&malformed_scope)),
             Err(DmarError::InvalidScope)
+        );
+    }
+
+    fn requester(segment: u16, bus: u8, device: u8, function: u8) -> PciRequesterId {
+        PciRequesterId {
+            segment,
+            bus,
+            device,
+            function,
+        }
+    }
+
+    #[test]
+    fn resolves_nested_bridge_scope_before_include_all_and_reports_rmrr_membership() {
+        let gpu_scope = scope(1, 0, &[(1, 0), (2, 0), (0, 0)]);
+        let bridge_rmrr_scope = scope(2, 0, &[(1, 0)]);
+        let mut structures = drhd(0, 0, 0xfed9_0000, &gpu_scope);
+        structures.extend(drhd(1, 0, 0xfed9_1000, &[]));
+        structures.extend(rmrr(0, 0x7000_0000, 0x7000_0fff, &bridge_rmrr_scope));
+        let dmar = DmarTable::parse(&table(&structures)).unwrap();
+        let gpu = requester(0, 2, 0, 0);
+        let other = requester(0, 7, 0, 0);
+        let topology = [
+            PciFunctionInfo::bridge(requester(0, 0, 1, 0), 0, 1, 4),
+            PciFunctionInfo::bridge(requester(0, 1, 2, 0), 1, 2, 3),
+            PciFunctionInfo::endpoint(gpu),
+            PciFunctionInfo::endpoint(other),
+        ];
+
+        assert_eq!(dmar.resolve_remapping_unit(gpu, &topology), Ok(0));
+        assert_eq!(dmar.resolve_remapping_unit(other, &topology), Ok(1));
+        assert_eq!(dmar.requester_in_reserved_region(0, gpu, &topology), Ok(true));
+        assert_eq!(dmar.requester_in_reserved_region(0, other, &topology), Ok(false));
+    }
+
+    #[test]
+    fn rejects_ambiguous_explicit_and_include_all_routing() {
+        let path = scope(1, 0, &[(4, 0)]);
+        let mut structures = drhd(0, 0, 0xfed9_0000, &path);
+        structures.extend(drhd(0, 0, 0xfed9_1000, &path));
+        let dmar = DmarTable::parse(&table(&structures)).unwrap();
+        let device = requester(0, 0, 4, 0);
+        let topology = [PciFunctionInfo::endpoint(device)];
+        assert_eq!(
+            dmar.resolve_remapping_unit(device, &topology),
+            Err(DmarResolveError::AmbiguousRemappingUnit)
+        );
+
+        let mut structures = drhd(1, 0, 0xfed9_0000, &[]);
+        structures.extend(drhd(1, 0, 0xfed9_1000, &[]));
+        let dmar = DmarTable::parse(&table(&structures)).unwrap();
+        assert_eq!(
+            dmar.resolve_remapping_unit(device, &topology),
+            Err(DmarResolveError::AmbiguousRemappingUnit)
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_malformed_bridge_topology() {
+        let path = scope(1, 0, &[(1, 0), (2, 0), (0, 0)]);
+        let dmar = DmarTable::parse(&table(&drhd(0, 0, 0xfed9_0000, &path))).unwrap();
+        let gpu = requester(0, 2, 0, 0);
+        let no_parent = [
+            PciFunctionInfo::bridge(requester(0, 0, 1, 0), 0, 1, 4),
+            PciFunctionInfo::endpoint(gpu),
+        ];
+        assert_eq!(
+            dmar.resolve_remapping_unit(gpu, &no_parent),
+            Err(DmarResolveError::ScopeFunctionNotFound)
+        );
+
+        let bad_bridge = [
+            PciFunctionInfo::bridge(requester(0, 0, 1, 0), 1, 1, 4),
+            PciFunctionInfo::bridge(requester(0, 1, 2, 0), 1, 2, 3),
+            PciFunctionInfo::endpoint(gpu),
+        ];
+        assert_eq!(
+            dmar.resolve_remapping_unit(gpu, &bad_bridge),
+            Err(DmarResolveError::InvalidBridge)
+        );
+
+        let out_of_range_child = [
+            PciFunctionInfo::bridge(requester(0, 0, 1, 0), 0, 1, 4),
+            PciFunctionInfo::bridge(requester(0, 1, 2, 0), 1, 2, 5),
+            PciFunctionInfo::endpoint(gpu),
+        ];
+        assert_eq!(
+            dmar.resolve_remapping_unit(gpu, &out_of_range_child),
+            Err(DmarResolveError::InvalidBridge)
+        );
+
+        let bridge_scope = scope(2, 0, &[(1, 0)]);
+        let dmar = DmarTable::parse(&table(&drhd(0, 0, 0xfed9_0000, &bridge_scope))).unwrap();
+        let missing_child_bridge = [
+            PciFunctionInfo::bridge(requester(0, 0, 1, 0), 0, 1, 4),
+            PciFunctionInfo::endpoint(gpu),
+        ];
+        assert_eq!(
+            dmar.resolve_remapping_unit(gpu, &missing_child_bridge),
+            Err(DmarResolveError::IncompleteBridgeTopology)
+        );
+    }
+
+    #[test]
+    fn requester_resolution_respects_segment_boundaries_and_validates_ids() {
+        let path = scope(1, 0, &[(4, 0)]);
+        let mut structures = drhd(0, 0, 0xfed9_0000, &path);
+        structures.extend(rmrr(0, 0x7000_0000, 0x7000_0fff, &path));
+        let dmar = DmarTable::parse(&table(&structures)).unwrap();
+        let device = requester(1, 0, 4, 0);
+        let topology = [PciFunctionInfo::endpoint(device)];
+        assert_eq!(
+            dmar.resolve_remapping_unit(device, &topology),
+            Err(DmarResolveError::NoRemappingUnit)
+        );
+        assert_eq!(
+            dmar.requester_in_reserved_region(0, device, &topology),
+            Ok(false)
+        );
+
+        let invalid = requester(0, 0, 32, 0);
+        assert_eq!(
+            dmar.resolve_remapping_unit(invalid, &[]),
+            Err(DmarResolveError::InvalidRequester)
         );
     }
 }
