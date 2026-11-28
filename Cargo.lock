@@ -111,6 +111,7 @@ dependencies = [
  "green-tea-arch",
  "green-tea-capabilities",
  "green-tea-clevo-lights",
+ "green-tea-dma",
  "green-tea-fit",
  "green-tea-framebuffer",
  "green-tea-fw-cfg",
@@ -164,6 +165,13 @@ name = "green-tea-dma"
 version = "0.1.0"
 dependencies = [
  "green-tea-memory",
+]
+
+[[package]]
+name = "green-tea-dma-test"
+version = "0.1.0"
+dependencies = [
+ "green-tea-bare",
 ]
 
 [[package]]

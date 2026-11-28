@@ -31,6 +31,7 @@ rt-runtime = []
 [dependencies]
 green-tea-capabilities = { path = "../green-tea-capabilities", default-features = false }
 green-tea-memory = { path = "../green-tea-memory" }
+green-tea-dma = { path = "../drivers/dma" }
 green-tea-arch = { path = "../green-tea-arch" }
 green-tea-pool = { path = "../allocators/pool" }
 green-tea-fit = { path = "../allocators/fit" }

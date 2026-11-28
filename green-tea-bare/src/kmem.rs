@@ -19,6 +19,8 @@ use core::cell::UnsafeCell;
 use core::hint::black_box;
 use core::ops::Range;
 use core::slice;
+use green_tea_dma::DmaBufferOwner;
+use green_tea_memory::PhysicalRange;
 
 pub use green_tea_kmem::frames::{self, Frame, Frames};
 pub use green_tea_kmem::slab::{self, Cache, Constructor, Destructor};
@@ -84,6 +86,48 @@ fn locked<R>(f: impl FnOnce(&mut Frames<'static>) -> R) -> R {
 /// or a [`KernelCache`] itself.
 pub fn with_frames<R>(f: impl FnOnce(&mut Frames<'static>) -> R) -> R {
     locked(f)
+}
+
+/// An allocated, contiguous block of page frames returned to the allocator on drop.
+#[must_use = "dropping a frame allocation returns it to the allocator"]
+pub struct FrameAllocation {
+    base: usize,
+    order: usize,
+}
+
+impl FrameAllocation {
+    /// Allocate `2^order` contiguous pages from the kernel frame allocator.
+    pub fn allocate(order: usize) -> Option<Self> {
+        if order >= frames::ORDERS {
+            return None;
+        }
+        let base = with_frames(|frames| frames.allocate(order))?;
+        Some(Self { base, order })
+    }
+
+    pub fn address(&self) -> usize {
+        self.base
+    }
+
+    pub fn range(&self) -> PhysicalRange {
+        let pages = 1usize << self.order;
+        PhysicalRange::new(self.base, pages * PAGE, PAGE).expect("frame block geometry is valid")
+    }
+}
+
+impl Drop for FrameAllocation {
+    fn drop(&mut self) {
+        let freed = with_frames(|frames| frames.free(self.base));
+        assert_eq!(freed, Ok(self.order), "frame allocator refused an owned block");
+    }
+}
+
+// SAFETY: the unique frame block remains allocated while this value is live. `mem::forget`
+// skips Drop, leaving the frames marked used and unavailable to the allocator.
+unsafe impl DmaBufferOwner for FrameAllocation {
+    fn range(&self) -> PhysicalRange {
+        Self::range(self)
+    }
 }
 
 /// A slab cache that can be a `static`, and takes its pages from the kernel's frames.

@@ -35,6 +35,7 @@ counts as four.
 
   coop      green-tea-coop: tasks yield to each other (riscv64, aarch64, x86_64)
   protected green-tea-black: x86_64 ring-3 process, mediated exit, and contained fault checks
+  dma       green-tea-dma-test: Intel VT-d allow/deny proof with QEMU's EDU endpoint (pc board)
   rt        green-tea-rt: fixed-priority preemption, timed wakeups, inheritance and bounded locks
   preempt   green-tea-preempt: a timer interrupt preempts tasks that never yield, and one
             that sleeps between steps (riscv64, aarch64, x86_64)
@@ -154,6 +155,7 @@ struct Kernel {
 const KERNELS: &[Kernel] = &[
     Kernel { name: "coop", package: "green-tea-coop", arches: ALL, test: None, disk: false, input: None },
     Kernel { name: "protected", package: "green-tea-black", arches: &["x86_64"], test: None, disk: false, input: None },
+    Kernel { name: "dma", package: "green-tea-dma-test", arches: &["x86_64"], test: Some("dma"), disk: false, input: None },
     Kernel { name: "rt", package: "green-tea-rt-kernel", arches: ALL, test: None, disk: false, input: None },
     Kernel { name: "preempt", package: "green-tea-preempt", arches: ALL, test: None, disk: false, input: None },
     Kernel { name: "latency", package: "green-tea-latency", arches: &["x86_64"], test: Some("countdown"), disk: false, input: None },
@@ -222,7 +224,7 @@ const ALL: &[&str] = &["riscv64", "aarch64", "x86_64"];
 const SMP_KERNELS: &[(&str, usize)] = &[("smp", 4), ("shard", 4), ("smr", 4)];
 
 /// The kernels that only make sense on the `pc` board.
-const PC_KERNELS: &[&str] = &["interrupts"];
+const PC_KERNELS: &[&str] = &["interrupts", "dma"];
 
 struct Arch {
     name: &'static str,
@@ -712,11 +714,19 @@ impl Run {
             Board::Pc => {
                 let vars = out_dir.join("pc").join(format!("{}.vars", job.label()));
                 fs::copy(OVMF_VARS, &vars)?;
-                cmd.args(["-machine", "q35", "-cpu", "max", "-m", "512M", "-vga", "std", "-net", "none"])
-                    .arg("-device")
-                    .arg("qemu-xhci,id=xhci");
-                if job.kernel.name != "protected" {
-                    cmd.args(["-device", "usb-kbd,bus=xhci.0"]);
+                cmd.args(["-machine", "q35", "-cpu", "max", "-m", "512M", "-vga", "std", "-net", "none"]);
+                if job.kernel.name == "dma" {
+                    cmd.args([
+                        "-device",
+                        "intel-iommu,intremap=off,caching-mode=off,device-iotlb=off,aw-bits=39",
+                        "-device",
+                        "edu,id=dma-probe,bus=pcie.0,addr=04.0,dma_mask=0xffffffff",
+                    ]);
+                } else {
+                    cmd.args(["-device", "qemu-xhci,id=xhci"]);
+                    if job.kernel.name != "protected" {
+                        cmd.args(["-device", "usb-kbd,bus=xhci.0"]);
+                    }
                 }
                 cmd.arg("-drive")
                     .arg(format!("if=pflash,format=raw,readonly=on,file={OVMF_CODE}"))

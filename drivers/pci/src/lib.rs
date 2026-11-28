@@ -72,6 +72,10 @@ impl Ecam {
         self.read_u16(f, DEVICE_ID)
     }
 
+    pub fn is_bridge(&self, f: Function) -> bool {
+        self.read_u8(f, HEADER_TYPE) & !HEADER_MULTI_FUNCTION == 1
+    }
+
     pub fn subsystem_id(&self, f: Function) -> u16 {
         self.read_u16(f, SUBSYSTEM_ID)
     }
@@ -146,6 +150,17 @@ impl Ecam {
         self.write_u16(f, COMMAND, command | COMMAND_MEMORY);
     }
 
+    /// Prevent this function from initiating new DMA transactions. This does not drain
+    /// transactions that the device has already issued.
+    pub fn disable_bus_master(&self, f: Function) {
+        let command = self.read_u16(f, COMMAND);
+        self.write_u16(f, COMMAND, command & !COMMAND_BUS_MASTER);
+    }
+
+    pub fn bus_master_enabled(&self, f: Function) -> bool {
+        self.read_u16(f, COMMAND) & COMMAND_BUS_MASTER != 0
+    }
+
     /// Allow the function to issue DMA transactions.
     ///
     /// # Safety
@@ -180,6 +195,10 @@ mod tests {
 
         fn set_u32(&mut self, offset: usize, value: u32) {
             self.0[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        fn set_u8(&mut self, offset: usize, value: u8) {
+            self.0[offset] = value;
         }
 
         /// A capability list with these `(offset, next)` entries, the first one at the head.
@@ -253,6 +272,29 @@ mod tests {
         let command = space.ecam().read_u16(F, COMMAND);
         assert_ne!(command & COMMAND_MEMORY, 0);
         assert_eq!(command & COMMAND_BUS_MASTER, 0);
+    }
+
+    #[test]
+    fn identifies_pci_to_pci_bridge_headers() {
+        let mut space = Space::new();
+        space.set_u8(HEADER_TYPE, 1);
+        assert!(space.ecam().is_bridge(F));
+        space.set_u8(HEADER_TYPE, HEADER_MULTI_FUNCTION);
+        assert!(!space.ecam().is_bridge(F));
+    }
+
+    #[test]
+    fn disabling_bus_master_preserves_other_command_bits() {
+        let space = Space::new();
+        space.ecam().write_u16(F, COMMAND, COMMAND_MEMORY | COMMAND_BUS_MASTER | 1);
+
+        space.ecam().disable_bus_master(F);
+
+        let command = space.ecam().read_u16(F, COMMAND);
+        assert_eq!(command & COMMAND_BUS_MASTER, 0);
+        assert_ne!(command & COMMAND_MEMORY, 0);
+        assert_eq!(command & 1, 1);
+        assert!(!space.ecam().bus_master_enabled(F));
     }
 
     #[test]

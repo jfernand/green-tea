@@ -649,8 +649,19 @@ impl Platform for Pc {
         }
         paging::enable_guard_pages();
         paging::unmap_heap();
-        init_usb(acpi.as_ref());
-        init_input_routes(acpi.as_ref());
+        if test == b"dma" {
+            let acpi = acpi.as_ref().expect("DMA proof requires ACPI");
+            let (ecam_base, buses) = acpi.ecam().expect("DMA proof requires an ECAM window");
+            let ecam_base = usize::try_from(ecam_base).expect("ECAM base must fit in the kernel address space");
+            let ecam_bytes = (usize::from(*buses.end()) - usize::from(*buses.start()) + 1) * 1024 * 1024;
+            paging::map_device(ecam_base, ecam_bytes).expect("could not map ECAM for DMA proof");
+            let dmar = acpi.dmar().expect("DMAR table is malformed").expect("DMA proof requires DMAR");
+            super::vtd::run_edu_dma_test(Ecam(ecam_base), buses, &dmar)
+                .unwrap_or_else(|error| panic!("VT-d EDU proof failed: {error}"));
+        } else {
+            init_usb(acpi.as_ref());
+            init_input_routes(acpi.as_ref());
+        }
     }
 
     /// The first call turns the input interrupts on. A machine without an IO APIC is polled.

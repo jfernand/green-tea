@@ -46,6 +46,8 @@ pub use user::{ProcessError, ProcessOutcome, USER_REGION_A, USER_REGION_B, UserP
 
 #[cfg(feature = "board-pc")]
 mod pc;
+#[cfg(feature = "board-pc")]
+mod vtd;
 #[cfg(not(feature = "board-pc"))]
 mod q35;
 #[cfg(feature = "board-pc")]

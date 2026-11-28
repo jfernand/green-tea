@@ -1,6 +1,8 @@
 #![no_std]
 
-use green_tea_memory::{OwnedRange, PhysicalRange};
+pub mod intel;
+
+use green_tea_memory::PhysicalRange;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const MAX_MAPPINGS: usize = 32;
@@ -70,6 +72,7 @@ pub enum DmaError {
     InvalidRange,
     MappingOverlap,
     Capacity,
+    OutOfMemory,
     NotQuiesced,
     InvalidMapping,
     Backend,
@@ -78,22 +81,42 @@ pub enum DmaError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MappingHandle(u64);
 
-struct Mapping<'memory> {
+struct Mapping<O> {
     id: MappingHandle,
     iova: usize,
-    owner: OwnedRange<'memory>,
+    owner: O,
+}
+
+/// A unique owner of an allocation that can be exposed to a DMA device.
+///
+/// # Safety
+/// `range` must describe the entire, exclusively allocated backing range for as long as
+/// `self` is alive. Dropping the owner may release that allocation to its allocator, so an
+/// implementation must not release or reuse the range through any other path. Forgetting the
+/// owner must keep the allocation unavailable for reuse indefinitely. This last guarantee is
+/// required because a failed IOMMU revocation causes `DmaDomain` to intentionally forget the
+/// owner rather than risk returning memory that a device may still access.
+pub unsafe trait DmaBufferOwner {
+    fn range(&self) -> PhysicalRange;
 }
 
 /// Architecture-specific enforcement for one device domain.
 ///
 /// # Safety
 /// Implementations must verify that the device is isolated from other devices or explicitly
-/// reject assignment. A successful `map` must install only the requested translation and
-/// complete the required IOTLB invalidation before returning. `quiesce` must stop the device
-/// and drain all in-flight DMA before returning. A successful `unmap` must remove and
-/// invalidate the translation. A failed `map` must leave the range unmapped; a failed
-/// `unmap` must leave the domain attached and the range owned by the caller. `detach` must
-/// prevent the requester from using this domain.
+/// reject assignment. A successful `attach` must leave the requester in a deny-by-default
+/// domain with bus mastering disabled. A failed `attach` must leave the requester unable to
+/// DMA and must not release partially installed tables while hardware can still reference
+/// them. A successful `map` must install only the requested translation and complete the
+/// required IOTLB invalidation before returning; a failed `map` must leave the requested
+/// range inaccessible. `quiesce` must stop the device and drain all in-flight DMA before
+/// returning. If `quiesce` fails, the caller must assume the device may still be active and
+/// retain every mapped owner. A successful `unmap` must remove and invalidate the translation;
+/// a failed `unmap` must leave the range mapped or inaccessible without releasing its owner,
+/// and keep any potentially referenced tables allocated. A failed `resume` must leave the
+/// device unable to issue DMA. `detach`
+/// must prevent the requester from using the domain; if it fails, the backend must retain any
+/// tables that hardware may still reference.
 pub unsafe trait IommuBackend {
     type Domain: Copy;
 
@@ -112,19 +135,19 @@ pub unsafe trait IommuBackend {
     fn detach(&mut self, domain: Self::Domain) -> Result<(), DmaError>;
 }
 
-/// An exclusively assigned device with fixed-capacity, explicitly owned DMA buffers.
+/// An exclusively assigned device with fixed-capacity, allocator-owned DMA buffers.
 #[must_use = "a DMA domain must be explicitly quiesced and detached"]
-pub struct DmaDomain<'backend, 'memory, B: IommuBackend, const N: usize = MAX_MAPPINGS> {
+pub struct DmaDomain<'backend, B: IommuBackend, O: DmaBufferOwner, const N: usize = MAX_MAPPINGS> {
     backend: &'backend mut B,
     device: DeviceId,
     domain: B::Domain,
-    mappings: [Option<Mapping<'memory>>; N],
+    mappings: [Option<Mapping<O>>; N],
     next_id: u64,
     running: bool,
     closed: bool,
 }
 
-impl<'backend, 'memory, B: IommuBackend, const N: usize> DmaDomain<'backend, 'memory, B, N> {
+impl<'backend, B: IommuBackend, O: DmaBufferOwner, const N: usize> DmaDomain<'backend, B, O, N> {
     pub fn assign(backend: &'backend mut B, device: DeviceId) -> Result<Self, DmaError> {
         if N == 0 {
             return Err(DmaError::Capacity);
@@ -145,13 +168,13 @@ impl<'backend, 'memory, B: IommuBackend, const N: usize> DmaDomain<'backend, 'me
         self.device
     }
 
-    /// Map an exclusively owned physical region while the device is stopped.
+    /// Map an exclusively owned physical allocation while the device is stopped.
     pub fn map_buffer(
         &mut self,
-        owner: OwnedRange<'memory>,
+        owner: O,
         iova: usize,
         permissions: DmaPermissions,
-    ) -> Result<MappingHandle, (OwnedRange<'memory>, DmaError)> {
+    ) -> Result<MappingHandle, (O, DmaError)> {
         if self.running {
             return Err((owner, DmaError::NotQuiesced));
         }
@@ -243,8 +266,8 @@ impl<'backend, 'memory, B: IommuBackend, const N: usize> DmaDomain<'backend, 'me
         Ok(())
     }
 
-    /// Revoke one mapping after quiescence and return its ownership token to the caller.
-    pub fn unmap_buffer(&mut self, handle: MappingHandle) -> Result<OwnedRange<'memory>, DmaError> {
+    /// Revoke one mapping after quiescence and return its allocation owner to the caller.
+    pub fn unmap_buffer(&mut self, handle: MappingHandle) -> Result<O, DmaError> {
         if self.running {
             return Err(DmaError::NotQuiesced);
         }
@@ -312,7 +335,7 @@ impl<'backend, 'memory, B: IommuBackend, const N: usize> DmaDomain<'backend, 'me
     }
 }
 
-impl<B: IommuBackend, const N: usize> Drop for DmaDomain<'_, '_, B, N> {
+impl<B: IommuBackend, O: DmaBufferOwner, const N: usize> Drop for DmaDomain<'_, B, O, N> {
     fn drop(&mut self) {
         if self.closed {
             return;
@@ -374,9 +397,12 @@ mod tests {
     extern crate std;
 
     use super::{
-        DeviceId, DmaDomain, DmaError, DmaPermissions, IommuBackend, MappingHandle, PAGE_SIZE,
+        DeviceId, DmaBufferOwner, DmaDomain, DmaError, DmaPermissions, IommuBackend, MappingHandle,
+        PAGE_SIZE,
     };
-    use green_tea_memory::{OwnedRange, PhysicalRange};
+    use green_tea_memory::PhysicalRange;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const DEVICE: DeviceId = DeviceId {
         segment: 0,
@@ -387,13 +413,49 @@ mod tests {
     const FIRST: usize = 0x1000_0000;
     const SECOND: usize = 0x1000_4000;
 
+    struct TestOwner {
+        range: PhysicalRange,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TestOwner {
+        fn drop(&mut self) {
+            self.drops
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // SAFETY: TestOwner models a unique allocator handle. Its Drop records allocation
+    // release, while forgetting it leaves the test allocation reserved.
+    unsafe impl DmaBufferOwner for TestOwner {
+        fn range(&self) -> PhysicalRange {
+            self.range
+        }
+    }
+
+    fn tracked(base: usize) -> (TestOwner, Arc<AtomicUsize>) {
+        let drops = Arc::new(AtomicUsize::new(0));
+        (
+            TestOwner {
+                range: PhysicalRange::new(base, PAGE_SIZE, PAGE_SIZE).unwrap(),
+                drops: drops.clone(),
+            },
+            drops,
+        )
+    }
+
     struct Fake {
         mappings: [(usize, PhysicalRange, DmaPermissions); 4],
         used: usize,
         attached: bool,
         running: bool,
         quiesces: usize,
+        fail_attach: bool,
+        fail_map: bool,
+        fail_quiesce: bool,
+        fail_resume: bool,
         fail_unmap: bool,
+        fail_detach: bool,
     }
 
     impl Fake {
@@ -408,7 +470,12 @@ mod tests {
                 attached: false,
                 running: false,
                 quiesces: 0,
+                fail_attach: false,
+                fail_map: false,
+                fail_quiesce: false,
+                fail_resume: false,
                 fail_unmap: false,
+                fail_detach: false,
             }
         }
     }
@@ -418,6 +485,9 @@ mod tests {
         type Domain = u8;
 
         fn attach(&mut self, _: DeviceId) -> Result<Self::Domain, DmaError> {
+            if self.fail_attach {
+                return Err(DmaError::Backend);
+            }
             if self.attached {
                 return Err(DmaError::DeviceBusy);
             }
@@ -432,6 +502,9 @@ mod tests {
             physical: PhysicalRange,
             access: DmaPermissions,
         ) -> Result<(), DmaError> {
+            if self.fail_map {
+                return Err(DmaError::Backend);
+            }
             if self.used
                 == self
                     .mappings
@@ -445,12 +518,18 @@ mod tests {
         }
 
         fn quiesce(&mut self, _: Self::Domain) -> Result<(), DmaError> {
+            if self.fail_quiesce {
+                return Err(DmaError::Backend);
+            }
             self.running = false;
             self.quiesces += 1;
             Ok(())
         }
 
         fn resume(&mut self, _: Self::Domain) -> Result<(), DmaError> {
+            if self.fail_resume {
+                return Err(DmaError::Backend);
+            }
             self.running = true;
             Ok(())
         }
@@ -471,6 +550,9 @@ mod tests {
         }
 
         fn detach(&mut self, _: Self::Domain) -> Result<(), DmaError> {
+            if self.fail_detach {
+                return Err(DmaError::Backend);
+            }
             if self.running || self.used != 0 {
                 return Err(DmaError::Backend);
             }
@@ -479,13 +561,11 @@ mod tests {
         }
     }
 
-    fn owned(base: usize) -> OwnedRange<'static> {
-        // SAFETY: these are distinct, page-aligned test ranges and the fake backend never
-        // dereferences them or performs hardware DMA.
-        unsafe { OwnedRange::new(PhysicalRange::new(base, PAGE_SIZE, PAGE_SIZE).unwrap()) }
+    fn owned(base: usize) -> TestOwner {
+        tracked(base).0
     }
 
-    fn domain(fake: &mut Fake) -> DmaDomain<'_, 'static, Fake, 4> {
+    fn domain(fake: &mut Fake) -> DmaDomain<'_, Fake, TestOwner, 4> {
         DmaDomain::assign(fake, DEVICE).unwrap()
     }
 
@@ -506,7 +586,7 @@ mod tests {
         assert_eq!(error, DmaError::InvalidRange);
         assert_eq!(
             owner
-                .into_range()
+                .range()
                 .start(),
             FIRST
         );
@@ -518,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn overlaps_and_capacity_are_rejected_before_backend_mapping() {
+    fn iova_overlap_physical_overlap_and_capacity_are_rejected_before_backend_mapping() {
         let mut fake = Fake::new();
         let mut domain = domain(&mut fake);
         let first = domain
@@ -528,13 +608,121 @@ mod tests {
             .map_buffer(owned(SECOND), 0x3000, DmaPermissions::DEVICE_READ)
             .unwrap_err();
         assert_eq!(error, DmaError::MappingOverlap);
+        let (_, error) = domain
+            .map_buffer(owned(FIRST), 0x4000, DmaPermissions::DEVICE_READ)
+            .unwrap_err();
+        assert_eq!(error, DmaError::MappingOverlap);
+        for index in 0..3 {
+            domain
+                .map_buffer(
+                    owned(SECOND + index * PAGE_SIZE),
+                    0x4000 + index * PAGE_SIZE,
+                    DmaPermissions::DEVICE_READ,
+                )
+                .unwrap_or_else(|(_, error)| panic!("map failed: {error:?}"));
+        }
+        let (_, error) = domain
+            .map_buffer(
+                owned(SECOND + 3 * PAGE_SIZE),
+                0x7000,
+                DmaPermissions::DEVICE_READ,
+            )
+            .unwrap_err();
+        assert_eq!(error, DmaError::Capacity);
         assert_eq!(
             domain
                 .backend
                 .used,
-            1
+            4
         );
         assert_eq!(first, MappingHandle(1));
+    }
+
+    #[test]
+    fn attach_failure_does_not_create_a_domain() {
+        let mut fake = Fake::new();
+        fake.fail_attach = true;
+
+        assert_eq!(
+            DmaDomain::<_, TestOwner, 4>::assign(&mut fake, DEVICE).err(),
+            Some(DmaError::Backend)
+        );
+        assert!(!fake.attached);
+    }
+
+    #[test]
+    fn failed_map_returns_the_still_owned_allocation() {
+        let mut fake = Fake::new();
+        fake.fail_map = true;
+        let (owner, drops) = tracked(FIRST);
+        let mut domain = domain(&mut fake);
+        let (owner, error) = domain
+            .map_buffer(owner, 0x3000, DmaPermissions::DEVICE_READ)
+            .unwrap_err();
+
+        assert_eq!(error, DmaError::Backend);
+        assert_eq!(
+            owner
+                .range()
+                .start(),
+            FIRST
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            domain
+                .backend
+                .used,
+            0
+        );
+        drop(owner);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_resume_does_not_mark_the_domain_running() {
+        let mut fake = Fake::new();
+        let mut domain = domain(&mut fake);
+        domain
+            .map_buffer(owned(FIRST), 0x3000, DmaPermissions::DEVICE_READ)
+            .unwrap_or_else(|(_, error)| panic!("map failed: {error:?}"));
+        domain
+            .backend
+            .fail_resume = true;
+
+        assert_eq!(domain.resume(), Err(DmaError::Backend));
+        assert!(!domain.running);
+        assert!(
+            !domain
+                .backend
+                .running
+        );
+    }
+
+    #[test]
+    fn failed_detach_keeps_the_domain_attached_after_mappings_are_revoked() {
+        let mut fake = Fake::new();
+        let (owner, drops) = tracked(FIRST);
+        let mut domain = domain(&mut fake);
+        domain
+            .map_buffer(owner, 0x3000, DmaPermissions::DEVICE_READ)
+            .unwrap_or_else(|(_, error)| panic!("map failed: {error:?}"));
+        domain
+            .backend
+            .fail_detach = true;
+
+        let (domain, error) = domain
+            .teardown()
+            .unwrap_err();
+
+        assert_eq!(error, DmaError::Backend);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(
+            domain
+                .backend
+                .attached
+        );
+        drop(domain);
+        assert!(fake.attached);
     }
 
     #[test]
@@ -560,7 +748,7 @@ mod tests {
             domain
                 .unmap_buffer(handle)
                 .unwrap()
-                .into_range()
+                .range()
                 .start(),
             FIRST
         );
@@ -625,9 +813,73 @@ mod tests {
             domain
                 .unmap_buffer(handle)
                 .unwrap()
-                .into_range()
+                .range()
                 .start(),
             FIRST
         );
+    }
+
+    #[test]
+    fn failed_unmap_leaks_the_real_owner_instead_of_releasing_its_allocation() {
+        let mut fake = Fake::new();
+        let (owner, drops) = tracked(FIRST);
+        let mut domain = domain(&mut fake);
+        domain
+            .map_buffer(owner, 0x3000, DmaPermissions::DEVICE_READ)
+            .unwrap_or_else(|(_, error)| panic!("map failed: {error:?}"));
+        domain
+            .backend
+            .fail_unmap = true;
+
+        drop(domain);
+
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.used, 1);
+        assert!(fake.attached);
+    }
+
+    #[test]
+    fn failed_quiescence_leaks_owners_while_the_device_may_still_be_running() {
+        let mut fake = Fake::new();
+        let (owner, drops) = tracked(FIRST);
+        let mut domain = domain(&mut fake);
+        domain
+            .map_buffer(owner, 0x3000, DmaPermissions::DEVICE_READ)
+            .unwrap_or_else(|(_, error)| panic!("map failed: {error:?}"));
+        domain
+            .resume()
+            .unwrap();
+        domain
+            .backend
+            .fail_quiesce = true;
+
+        drop(domain);
+
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(fake.running);
+        assert_eq!(fake.used, 1);
+    }
+
+    #[test]
+    fn successful_unmap_returns_the_owner_without_releasing_its_allocation() {
+        let mut fake = Fake::new();
+        let (owner, drops) = tracked(FIRST);
+        let mut domain = domain(&mut fake);
+        let handle = domain
+            .map_buffer(owner, 0x3000, DmaPermissions::DEVICE_READ)
+            .unwrap_or_else(|(_, error)| panic!("map failed: {error:?}"));
+        let owner = domain
+            .unmap_buffer(handle)
+            .unwrap();
+
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            owner
+                .range()
+                .start(),
+            FIRST
+        );
+        drop(owner);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }
