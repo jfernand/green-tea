@@ -1,0 +1,15 @@
+[package]
+name = "green-tea-fdt"
+description = "Reading a flattened device tree: where the RAM is, and what of it is reserved."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+# no_std; builds for the host (its tests) and the bare-metal targets. See drivers/README.md.
+
+[lib]
+bench = false

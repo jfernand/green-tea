@@ -112,6 +112,7 @@ dependencies = [
  "green-tea-capabilities",
  "green-tea-clevo-lights",
  "green-tea-dma",
+ "green-tea-fdt",
  "green-tea-fit",
  "green-tea-framebuffer",
  "green-tea-fw-cfg",
@@ -173,6 +174,10 @@ version = "0.1.0"
 dependencies = [
  "green-tea-bare",
 ]
+
+[[package]]
+name = "green-tea-fdt"
+version = "0.1.0"
 
 [[package]]
 name = "green-tea-fit"

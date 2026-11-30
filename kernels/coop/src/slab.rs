@@ -1,7 +1,9 @@
 //! The test of the kernel's own allocators, `cargo xtask kernel --kernel slab`.
 //!
-//! First the page frames: the RAM after the kernel, handed out in blocks of 1 to 1,024
-//! pages by a buddy system that keeps its records in a table. The test prints the free
+//! First the page frames: the RAM after the kernel, as much as the firmware says is free,
+//! handed out in blocks of 1 to 1,024 pages by a buddy system that keeps its records in a
+//! table. How much that is differs from board to board, so the test works out what to
+//! expect from the size of the region. The test prints the free
 //! blocks by order after each step, frees every other page to show memory that is half
 //! free with no two pages together, and runs a random workload.
 //!
@@ -47,7 +49,7 @@ pub fn test(fb: Framebuffer) {
                 "PASS: {} pages freed one by one merged {merges} times into the blocks they came from; 40 objects \
                  allocated twice were constructed {constructed} times; {TASKS} tasks took {per_slab} stacks from \
                  the pool, and {at_once} ran at once",
-                kmem::PAGES - kmem::TABLE_PAGES
+                kmem::pages() - kmem::table_pages()
             );
         }
     }
@@ -72,29 +74,52 @@ fn page_of(addr: usize) -> usize {
     (addr - kmem::region().start) / PAGE
 }
 
+/// The free blocks a buddy system starts with over pages `from..to` of its region: from
+/// the first page up, the largest block that starts there, is aligned to its size, and
+/// fits. Freeing the pages one at a time, with every pair of buddies merged, leaves these.
+fn largest_blocks(from: usize, to: usize) -> Free {
+    let mut free = [0; ORDERS];
+    let mut page = from;
+    while page < to {
+        let order = (0..=MAX_ORDER).rev().find(|o| page.is_multiple_of(1 << o) && page + (1 << o) <= to).unwrap_or(0);
+        free[order] += 1;
+        page += 1 << order;
+    }
+    free
+}
+
+/// The free blocks after allocating a block of `order` from `free`, as the buddy system
+/// does it: take a block of the smallest order that has one and is large enough, and halve
+/// it down to `order`, which leaves one free block of each order on the way.
+fn after_allocating(mut free: Free, order: usize) -> Option<Free> {
+    let from = (order..ORDERS).find(|o| free[*o] > 0)?;
+    free[from] -= 1;
+    (order..from).for_each(|half| free[half] += 1);
+    Some(free)
+}
+
 /// The page allocator as the kernel starts with it. Nothing has allocated from it yet:
 /// the test runs before the first task.
 fn boot_state() -> Result<Free, String> {
     let region = kmem::region();
     println!(
-        "page frames: {} of {PAGE} bytes, the {} MiB of RAM from {:#x}, where the kernel ends",
-        kmem::PAGES,
-        kmem::REGION >> 20,
-        region.start
+        "page frames: {} of {PAGE} bytes, the {} MiB of RAM from {:#x}, where the kernel ends, to {:#x}, where the \
+         firmware says the free RAM ends",
+        kmem::pages(),
+        kmem::region_bytes() >> 20,
+        region.start,
+        region.end
     );
     println!(
         "their table: {} records of {} bytes, in the first {} pages",
-        kmem::PAGES,
+        kmem::pages(),
         size_of::<kmem::Frame>(),
-        kmem::TABLE_PAGES
+        kmem::table_pages()
     );
     println!("  {:24}    0    1    2    3    4    5    6    7    8    9   10 pages free", "free blocks of order");
     let boot = show("at boot");
     with_frames(|frames| frames.check())?;
-    // 12 pages of table leave 4 pages up to 16, then 16, 32, ... 512, and three of 1,024.
-    let mut expected = [0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 3];
-    expected[MAX_ORDER] = 3;
-    if boot != expected || kmem::TABLE_PAGES != 12 {
+    if boot != largest_blocks(kmem::table_pages(), kmem::pages()) {
         return Err("the page allocator didn't start with the region in its largest blocks".into());
     }
     Ok(boot)
@@ -109,7 +134,8 @@ fn blocks(boot: Free) -> Result<(), String> {
     show(&format!("b = allocate(0): page {}", page_of(b)));
     let c = allocate(3)?;
     let split = show(&format!("c = allocate(3): page {}", page_of(c)));
-    if (page_of(a), page_of(b), page_of(c)) != (12, 13, 16) || split != [0, 1, 0, 1, 0, 1, 1, 1, 1, 1, 3] {
+    let expected = [0, 0, 3].into_iter().try_fold(boot, after_allocating);
+    if Some(split) != expected || !page_of(c).is_multiple_of(8) {
         return Err("a block wasn't halved as it should be".into());
     }
     if with_frames(|frames| frames.order_of(c)) != Some(3) {
@@ -124,7 +150,10 @@ fn blocks(boot: Free) -> Result<(), String> {
     let again = with_frames(|frames| frames.free(c));
     println!("  free(c) again: {again:?}");
     with_frames(|frames| frames.check())?;
-    if with_frames(|frames| frames.free_blocks()) != boot || (stats.splits, stats.merges) != (3, 3) {
+    // Each allocation took one free block and each halving left one: the halvings are the
+    // change in the number of free blocks, plus the three allocations.
+    let halvings = split.iter().sum::<usize>() + 3 - boot.iter().sum::<usize>();
+    if with_frames(|frames| frames.free_blocks()) != boot || (stats.splits, stats.merges) != (halvings, halvings) {
         return Err("three blocks freed didn't merge back into the blocks they were split from".into());
     }
     if again != Err(frames::FreeError::NotAllocated) {
@@ -156,10 +185,11 @@ fn every_other_page(boot: Free) -> Result<usize, String> {
     println!(
         "  {} pages free, {} in use; a request for two pages together: {}",
         with_frames(|frames| frames.free_pages()),
-        pages.len() - pages.len() / 2,
+        pages.len() / 2,
         if pair.is_none() { "refused" } else { "granted" }
     );
-    if pages.len() != kmem::PAGES - kmem::TABLE_PAGES || half[0] != pages.len() / 2 || half[1..] != [0; MAX_ORDER] {
+    // The first, the third and so on are free: half the pages, or one more if the number is odd.
+    if pages.len() != kmem::pages() - kmem::table_pages() || half[0] != pages.len().div_ceil(2) || half[1..] != [0; MAX_ORDER] {
         return Err("every other page free should be that many blocks of one page".into());
     }
     if pair.is_some() {
@@ -199,16 +229,18 @@ impl Random {
 }
 
 const OPERATIONS: usize = 20_000;
-const HELD: usize = 300;
 
-/// Blocks of 1 to 32 pages, allocated and freed at random.
+/// Blocks of 1 to 32 pages, allocated and freed at random. At most one block is held for
+/// every 14 free pages: blocks of the average size, 10.5 pages, would fill three quarters
+/// of the memory, so on any size of region the workload runs short now and then.
 fn workload(boot: Free) -> Result<(), String> {
     let before = with_frames(|frames| frames.stats());
+    let held_at_most = with_frames(|frames| frames.free_pages()) / 14;
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
-    let mut held: Vec<usize> = Vec::with_capacity(HELD);
+    let mut held: Vec<usize> = Vec::with_capacity(held_at_most);
     let (mut most, mut at_most) = (0, ([0; ORDERS], 0, 0));
     for _ in 0..OPERATIONS {
-        if held.len() < HELD && !random.next().is_multiple_of(3) {
+        if held.len() < held_at_most && !random.next().is_multiple_of(3) {
             let order = random.next() % 6;
             if let Some(block) = with_frames(|frames| frames.allocate(order)) {
                 held.push(block);
@@ -217,34 +249,39 @@ fn workload(boot: Free) -> Result<(), String> {
             let block = held.swap_remove(random.next() % held.len());
             with_frames(|frames| frames.free(block)).map_err(|e| format!("a block couldn't be freed: {e:?}"))?;
         }
-        let used = with_frames(|frames| frames.used_pages()) - kmem::TABLE_PAGES;
+        let used = with_frames(|frames| frames.used_pages()) - kmem::table_pages();
         if used > most {
             most = used;
             at_most = with_frames(|frames| (frames.free_blocks(), frames.free_pages(), held.len()));
         }
     }
-    println!("{OPERATIONS} allocations and frees at random, of 1 to 32 pages, up to {HELD} blocks at once:");
+    println!("{OPERATIONS} allocations and frees at random, of 1 to 32 pages, up to {held_at_most} blocks at once:");
     let (free, pages, blocks) = at_most;
     row("at the most in use", free, pages);
     println!("  then: {most} pages in {blocks} blocks");
     let end = show("at the end");
-    let (in_use, largest) = with_frames(|frames| (frames.used_pages() - kmem::TABLE_PAGES, frames.largest_free()));
+    let (in_use, largest) = with_frames(|frames| (frames.used_pages() - kmem::table_pages(), frames.largest_free()));
     println!(
         "  then: {in_use} pages in {} blocks; the largest free block is of order {}",
         held.len(),
         largest.map_or(String::from("none"), |order| format!("{order}"))
     );
-    // Free pages aren't a free block: ask for the order above the largest there is.
+    // Free pages aren't a free block: ask for the order above the largest there is, if
+    // there is an order above it.
     let above = largest.map_or(0, |order| order + 1);
-    let large = with_frames(|frames| frames.allocate(above));
-    println!(
-        "  a request for {} pages together (order {above}), with {} free: {}",
-        1 << above,
-        with_frames(|frames| frames.free_pages()),
-        if large.is_none() { "refused" } else { "granted" }
-    );
-    if large.is_some() || above > MAX_ORDER {
-        return Err("a block was found of an order that has no free block".into());
+    if above > MAX_ORDER {
+        println!("  a free block of the largest order is left: there is no larger one to ask for");
+    } else {
+        let large = with_frames(|frames| frames.allocate(above));
+        println!(
+            "  a request for {} pages together (order {above}), with {} free: {}",
+            1 << above,
+            with_frames(|frames| frames.free_pages()),
+            if large.is_none() { "refused" } else { "granted" }
+        );
+        if large.is_some() {
+            return Err("a block was found of an order that has no free block".into());
+        }
     }
     with_frames(|frames| frames.check())?;
     for block in held {
