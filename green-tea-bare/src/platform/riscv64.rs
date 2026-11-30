@@ -54,6 +54,9 @@ _start:
     mv tp, zero
     la t0, GREEN_TEA_BOOT_HART
     sd a0, 0(t0)
+    # And where OpenSBI left the device tree, which says how much RAM there is.
+    la t0, GREEN_TEA_DEVICE_TREE
+    sd a1, 0(t0)
 
     call kmain
 3:  wfi
@@ -78,6 +81,10 @@ green_tea_secondary_entry:
 /// The hart `_start` ran on.
 #[unsafe(no_mangle)]
 static mut GREEN_TEA_BOOT_HART: usize = 0;
+
+/// The device tree's address, which OpenSBI passed in a1.
+#[unsafe(no_mangle)]
+static mut GREEN_TEA_DEVICE_TREE: usize = 0;
 
 unsafe extern "C" {
     fn green_tea_secondary_entry();
@@ -174,6 +181,15 @@ impl Platform for RiscvVirt {
             -3 => Err("no such hart"), // SBI_ERR_INVALID_PARAM
             _ => Err("the firmware refused to start the hart"),
         }
+    }
+
+    /// From the device tree OpenSBI passed, which reserves OpenSBI's own memory, and
+    /// which QEMU put near the top of RAM. The page tables map the first GiB of RAM, so the
+    /// free RAM ends there at the latest.
+    fn free_ram_end(from: usize) -> usize {
+        // SAFETY: only `_start` writes it, before any Rust runs.
+        let tree = unsafe { (&raw const GREEN_TEA_DEVICE_TREE).read() };
+        super::device_tree_free_ram_end(tree, from).min(paging::MAPPED_END)
     }
 
     fn display() -> Result<Framebuffer, &'static str> {
@@ -440,6 +456,8 @@ mod paging {
     const GIB: usize = 1 << 30;
     const MIB2: usize = 2 << 20;
     const RAM: usize = 0x8000_0000; // to 0xc000_0000: up to 1 GiB of RAM
+    /// The end of the RAM the tables map.
+    pub const MAPPED_END: usize = RAM + GIB;
 
     #[repr(C, align(4096))]
     struct Table([u64; 512]);

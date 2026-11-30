@@ -49,6 +49,17 @@ use crate::event::Event;
 use green_tea_capabilities::{Capabilities, Capability};
 use green_tea_virtio as virtio;
 
+/// [`Platform::free_ram_end`] from the device tree at `at`: the end of the RAM `from` is
+/// in, less the ranges the tree reserves, and less the tree itself if it is above `from`.
+#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+fn device_tree_free_ram_end(at: usize, from: usize) -> usize {
+    // SAFETY: the board's promise that a tree is at `at`, which nothing has written over:
+    // the page frames stop below it.
+    let fdt = unsafe { green_tea_fdt::Fdt::from_addr(at) }.unwrap_or_else(|| panic!("no device tree at {at:#x}"));
+    let end = fdt.free_end(from as u64).unwrap_or_else(|| panic!("{from:#x} isn't in free RAM, says the device tree")) as usize;
+    if (from..end).contains(&at) { at } else { end }
+}
+
 #[cfg(all(feature = "board-pc", not(target_arch = "x86_64")))]
 compile_error!("the board-pc feature is for x86_64");
 
@@ -139,6 +150,13 @@ pub trait Platform {
     fn ram_end() -> Option<usize> {
         None
     }
+
+    /// Where the free RAM from `from` up ends: the end of the RAM that `from` is in, as the
+    /// firmware describes it, or the start of the first thing the firmware keeps above
+    /// `from` in that RAM, whichever is lower. The page frames run from the kernel's end to
+    /// here (see [`crate::kmem`]). Panics if the firmware's description can't be read, or
+    /// `from` isn't in free RAM.
+    fn free_ram_end(from: usize) -> usize;
 
     /// What's signalled when console input may have arrived, on a board where input raises
     /// interrupts. `None` means the console has to be polled.

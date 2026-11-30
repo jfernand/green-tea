@@ -2,11 +2,10 @@
 //! of objects cut from them. The allocators are green-tea-kmem's; here is the kernel's one
 //! instance of each.
 //!
-//! The page frames are the [`REGION`] bytes of RAM after the kernel's last section.
-//! `cargo xtask kernel` starts QEMU with 128 MiB, and the kernel and this region end well
-//! inside that on every board. On a machine with too little, the first use panics. The
-//! allocator's table, a record per frame, is in the region's first pages, which are never
-//! handed out.
+//! The page frames are the RAM after the kernel's last section, up to where the firmware
+//! says the free RAM ends ([`Platform::free_ram_end`]): the device tree on riscv64 and
+//! aarch64, PVH's memory map on q35, GRUB's on a PC. The allocator's table, a record per
+//! frame, is in the region's first pages, which are never handed out.
 //!
 //! A [`KernelCache`] is a slab cache in a static, whose slabs are pages from here. Every
 //! operation on the frames or on a cache runs with interrupts off, as the heap's do, and
@@ -19,6 +18,7 @@ use core::cell::UnsafeCell;
 use core::hint::black_box;
 use core::ops::Range;
 use core::slice;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use green_tea_dma::DmaBufferOwner;
 use green_tea_memory::PhysicalRange;
 
@@ -30,18 +30,36 @@ unsafe extern "C" {
     static __kernel_end: u8;
 }
 
-/// How much RAM the page allocator manages, from the kernel's end up.
-pub const REGION: usize = 16 * 1024 * 1024;
-/// How many page frames that is.
-pub const PAGES: usize = REGION / PAGE;
-/// The pages at the start of the region that hold the table of frames.
-pub const TABLE_PAGES: usize = (PAGES * size_of::<Frame>()).div_ceil(PAGE);
+/// The region's end, once it has been asked of the board: 0 until then.
+static END: AtomicUsize = AtomicUsize::new(0);
 
-/// The region's addresses.
+/// The region's addresses: from the kernel's end to the end of the free RAM, rounded down
+/// to a page.
 pub fn region() -> Range<usize> {
     // Through `black_box` for the reason in memory.rs: the symbol's address is another's.
     let start = black_box(&raw const __kernel_end as usize);
-    start..start + REGION
+    let mut end = END.load(Relaxed);
+    if end == 0 {
+        end = Board::free_ram_end(start) & !(PAGE - 1);
+        assert!(end > start, "no free RAM after the kernel, which ends at {start:#x}");
+        END.store(end, Relaxed);
+    }
+    start..end
+}
+
+/// How many bytes of RAM the page allocator manages, from the kernel's end up.
+pub fn region_bytes() -> usize {
+    region().len()
+}
+
+/// How many page frames that is.
+pub fn pages() -> usize {
+    region_bytes() / PAGE
+}
+
+/// The pages at the start of the region that hold the table of frames.
+pub fn table_pages() -> usize {
+    (pages() * size_of::<Frame>()).div_ceil(PAGE)
 }
 
 struct Kmem(UnsafeCell<Option<Frames<'static>>>); // None until the first use
@@ -62,12 +80,14 @@ fn start() -> Frames<'static> {
     if let Some(ram_end) = Board::ram_end() {
         assert!(end <= ram_end, "the page frames end at {end:#x}, past the end of RAM at {ram_end:#x}");
     }
+    let (pages, table_pages) = (pages(), table_pages());
     let table = base as *mut Frame;
-    // SAFETY: linker.ld ends the kernel on a page, the RAM after it is there (checked above,
-    // or a fault if not) and nothing else uses it. The table is written before a reference to it is made.
+    // SAFETY: linker.ld ends the kernel on a page, the firmware says the RAM after it is
+    // there and free, and nothing else uses it. The table is written before a reference to
+    // it is made.
     unsafe {
-        (0..PAGES).for_each(|frame| table.add(frame).write(Frame::NEW));
-        Frames::new(base, slice::from_raw_parts_mut(table, PAGES), TABLE_PAGES)
+        (0..pages).for_each(|frame| table.add(frame).write(Frame::NEW));
+        Frames::new(base, slice::from_raw_parts_mut(table, pages), table_pages)
     }
 }
 

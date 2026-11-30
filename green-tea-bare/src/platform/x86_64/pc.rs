@@ -770,6 +770,14 @@ impl Platform for Pc {
         Some(RAM_END.load(Ordering::Relaxed))
     }
 
+    /// The end of the free range of GRUB's memory map that the kernel is in, which `init`
+    /// read; `_start` maps the first 4 GiB, so the free RAM ends there at the latest.
+    fn free_ram_end(from: usize) -> usize {
+        let end = RAM_END.load(Ordering::Relaxed);
+        assert!(from < end, "{from:#x} isn't in the free RAM the kernel is in, which ends at {end:#x}");
+        end.min(4 << 30)
+    }
+
     fn display() -> Result<Framebuffer, &'static str> {
         // SAFETY: only `init` writes it, before this can be called.
         let Some(fb) = (unsafe { (&raw const SCREEN).read() }) else {

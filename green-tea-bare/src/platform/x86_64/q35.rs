@@ -16,6 +16,11 @@ use green_tea_virtio::{self as virtio, AnyTransport};
 
 pub struct Q35;
 
+/// The first word of PVH's start_info, which QEMU passes in ebx.
+const START_INFO_MAGIC: u32 = 0x336e_c578;
+/// A start_info memory map entry's type for RAM that is free to use.
+const START_INFO_RAM: u32 = 1;
+
 global_asm!(
     r#"
     # PVH: "XEN_ELFNOTE_PHYS32_ENTRY" (type 18) holds the 32-bit entry point.
@@ -123,6 +128,28 @@ impl Platform for Q35 {
         use green_tea_fw_cfg::FwCfgPort;
         IoPorts.select(0x03);
         Some(u64::from_le_bytes([0; 8].map(|_| IoPorts.read_u8())) as usize)
+    }
+
+    /// From the memory map in PVH's start_info, whose address `_start` kept from ebx. Not
+    /// from fw_cfg's size of RAM: SeaBIOS keeps its tables in the top megabytes, and the
+    /// map marks them reserved. `_start` maps the first 4 GiB, so the free RAM ends there
+    /// at the latest.
+    fn free_ram_end(from: usize) -> usize {
+        // SAFETY: only `_start` writes it, before any Rust runs, and nothing writes over the
+        // start_info QEMU left: it is below the kernel.
+        let info = unsafe { read_volatile(&raw const super::green_tea_boot_info) } as usize;
+        let word = |at: usize| unsafe { read_volatile((info + at) as *const u32) };
+        let quad = |at: usize| unsafe { read_volatile((info + at) as *const u64) };
+        assert!(word(0) == START_INFO_MAGIC && word(4) >= 1, "no PVH start_info with a memory map at {info:#x}");
+        let (map, entries) = (quad(40) as usize, word(48) as usize);
+        let end = (0..entries)
+            .map(|i| map + i * 24)
+            // SAFETY: entries of the map start_info points to: an address, a size and a type.
+            .map(|e| unsafe { (read_volatile(e as *const u64), read_volatile((e + 8) as *const u64), read_volatile((e + 16) as *const u32)) })
+            .find(|&(base, len, kind)| kind == START_INFO_RAM && (base..base + len).contains(&(from as u64)))
+            .map(|(base, len, _)| (base + len) as usize)
+            .unwrap_or_else(|| panic!("{from:#x} isn't in free RAM, says PVH's memory map"));
+        end.min(4 << 30)
     }
 
     fn display() -> Result<Framebuffer, &'static str> {

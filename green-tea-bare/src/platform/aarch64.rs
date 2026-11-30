@@ -24,6 +24,9 @@ use green_tea_virtio::{self as virtio, AnyTransport};
 
 pub struct AarchVirt;
 
+/// Where QEMU puts the device tree: the start of RAM.
+const DEVICE_TREE: usize = 0x4000_0000;
+
 global_asm!(
     r#"
     .section .text.entry, "ax"
@@ -145,6 +148,12 @@ impl Platform for AarchVirt {
             -2 => Err("no such CPU"), // INVALID_PARAMETERS
             _ => Err("PSCI refused to turn the CPU on"),
         }
+    }
+
+    /// From the device tree. With no firmware, QEMU puts it at the start of RAM, below the
+    /// kernel: build.rs leaves 2 MiB there for it.
+    fn free_ram_end(from: usize) -> usize {
+        super::device_tree_free_ram_end(DEVICE_TREE, from)
     }
 
     fn display() -> Result<Framebuffer, &'static str> {
