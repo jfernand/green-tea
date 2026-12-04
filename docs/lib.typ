@@ -9,7 +9,7 @@
 #let repo(path) = link(repo-url + "/blob/" + pinned + "/" + path, raw(path))
 
 #let _badge(n) = box(baseline: 12%, circle(radius: 4.4pt, fill: brand-primary, stroke: none,
-  align(center + horizon, text(font: font-mono, size: 5.8pt, weight: 700, fill: c-black, str(n)))))
+  align(center + horizon, text(font: font-mono, top-edge: mono-top-edge, size: 5.8pt, weight: 700, fill: c-black, str(n)))))
 
 // A listing from the repository: `lines` are the source lines it shows, as (from, to)
 // ranges. In the listing, a line that is exactly `// …` marks a cut, and a line that starts
@@ -39,13 +39,13 @@
       stroke: pv((left: 3pt + brand-primary), (left: 3pt + brand-primary, bottom: 0.5pt + border-default)),
       inset: (left: 11pt, right: 9pt, y: 5pt),
       grid(columns: (1fr, auto), align: (left, right),
-        link(url, text(font: font-mono, size: 6.6pt, fill: pv(c-amber-300, amber-txt), path)),
-        text(font: font-mono, size: 6.6pt, fill: c-steel-400, pinned + " · L" + str(first) + "–" + str(last))))
+        link(url, text(font: font-mono, top-edge: mono-top-edge, size: 6.6pt, fill: pv(c-amber-300, amber-txt), path)),
+        text(font: font-mono, top-edge: mono-top-edge, size: 6.6pt, fill: c-steel-400, pinned + " · L" + str(first) + "–" + str(last))))
     #{
       show raw.where(block: true): it => block(width: 100%, above: 0pt, breakable: breakable,
         fill: pv(c-ink, none), stroke: (left: 3pt + brand-primary), inset: (left: 11pt, right: 9pt, top: 7pt, bottom: 9pt))[
         #set par(justify: false, leading: 0.55em)
-        #set text(font: font-mono, size: size, fill: pv(c-paper, c-ink))
+        #set text(font: font-mono, top-edge: mono-top-edge, size: size, fill: pv(c-paper, c-ink))
         #it.lines.join(linebreak())
       ]
       show raw.line: it => {
@@ -71,7 +71,7 @@
   stroke: 0.6pt + border-strong, fill: pv(c-white, none))[
   #block(width: 100%, fill: pv(c-steel-100, none), stroke: pv(none, (bottom: 0.5pt + border-strong)),
     inset: (x: 8pt, y: 3.5pt), below: 0pt, label(fill: c-steel-600, size: 6pt, title))
-  #show raw.where(block: true): r => text(font: font-mono, size: size, fill: c-steel-800, r.lines.map(l => l.text).join("\n"))
+  #show raw.where(block: true): r => text(font: font-mono, top-edge: mono-top-edge, size: size, fill: c-steel-800, r.lines.map(l => l.text).join("\n"))
   #set par(justify: false, leading: 0.5em)
   #block(inset: (x: 8pt, y: 7pt), above: 0pt, width: 100%, body)
 ]
@@ -80,7 +80,7 @@
   fill: pv(c-ink, none), stroke: pv(none, 1pt + c-ink), inset: 13pt)[
   #set text(fill: pv(c-paper, c-ink), size: 8.8pt)
   #show raw.where(block: false): it => box(fill: pv(c-steel-800, none), inset: (x: 2.5pt), outset: (y: 2.5pt),
-    text(font: font-mono, size: 7.8pt, fill: pv(c-amber-200, c-ink), it.text))
+    text(font: font-mono, top-edge: mono-top-edge, size: 7.8pt, fill: pv(c-amber-200, c-ink), it.text))
   #label(fill: pv(brand-primary, amber-txt), size: 6.6pt)[Key takeaways]
   #v(3pt)
   #set list(marker: text(fill: brand-primary)[■], body-indent: 7pt)
@@ -96,8 +96,8 @@
         fill: if for-print { none } else if calc.rem(i, 2) == 0 { c-ink } else { c-steel-800 },
         stroke: pv((right: 0.6pt + c-steel-600), (y: 0.8pt + c-ink, left: if i == 0 { 0.8pt + c-ink }, right: 0.8pt + c-ink)),
         align(center + horizon)[
-          #text(font: font-mono, size: 6.8pt, fill: pv(c-paper, c-ink), weight: 600)[#f.at(0)] \
-          #text(font: font-mono, size: 6pt, fill: pv(brand-primary, amber-txt))[#f.at(1)]
+          #text(font: font-mono, top-edge: mono-top-edge, size: 6.8pt, fill: pv(c-paper, c-ink), weight: 600)[#f.at(0)] \
+          #text(font: font-mono, top-edge: mono-top-edge, size: 6pt, fill: pv(brand-primary, amber-txt))[#f.at(1)]
         ])))
     #if caption != none { v(3pt); label-sm[#caption] }
   ]
@@ -149,7 +149,7 @@
     #v(6pt, weak: true)
     #grid(columns: (auto, 1fr), column-gutter: 12pt,
       block(fill: brand-primary, inset: (x: 7pt, y: 4pt),
-        text(font: font-mono, weight: 600, size: 9pt, fill: c-black, context counter(heading).display("A"))),
+        text(font: font-mono, top-edge: mono-top-edge, weight: 600, size: 9pt, fill: c-black, context counter(heading).display("A"))),
       display(size: 25pt)[#it.body])
   ]
   show heading.where(level: 2): it => block(above: 17pt, below: 8pt, breakable: false)[
